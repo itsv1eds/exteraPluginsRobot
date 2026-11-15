@@ -277,7 +277,7 @@
   "ask_update_example": "<b>展示此次更新的变化</b>\n\n请为此版本单独附加 1 至 {max} 张照片或视频，展示更新内容。没有示例无法提交更新。审核员可以查看，发布后也会出现在帖子评论中。",
   "submission_example_required": "请至少附加一张照片或一段视频，展示插件的使用效果。",
   "btn_comment_send": "提交申请",
-  "quiz_intro": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>规则测验</b>\n\n提交前请回答 {count} 道关于发布规则的题目。\n答错后将使用新题目重新开始测验。\n\n规则：https://t.me/exteraPluginsSup/93",
+  "quiz_intro": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>规则测验</b>\n\n提交前请回答 {count} 道关于发布规则的题目。\n答错后将使用新题目重新开始测验。\n测验只需通过一次。\n\n规则：https://t.me/exteraPluginsSup/93",
   "quiz_btn_start": "开始测验",
   "quiz_question": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>第 {current}/{total} 题</b>\n\n{text}",
   "quiz_wrong": "回答错误。请重新阅读规则，测验将重新开始。",
@@ -881,5 +881,14 @@
   "kb_field_link": "链接",
   "payment_unknown": "此付款已失效，请在机器人中重新打开付款。",
   "vote_public_label": "公开投票（通过链接，不计入门槛）",
-  "backup_recipient_not_super": "只有超级管理员会收到备份。请先把此 id 加为超级管理员。"
+  "backup_recipient_not_super": "只有超级管理员会收到备份。请先把此 id 加为超级管理员。",
+  "kb_field_examples": "示例媒体",
+  "btn_change_examples": "更换示例",
+  "btn_example_media_save": "保存示例",
+  "ask_example_media_replace": "<b>新的使用示例</b>\n\n请发送 1 至 {max} 张照片或视频，它们将替换当前示例。",
+  "example_media_state": "已添加文件：{count} / {max}。可继续发送或保存。",
+  "example_media_saved": "示例已更新。",
+  "example_media_unavailable": "目前无法更改此插件的示例。",
+  "example_media_busy": "示例正在发布中，请稍后再试。",
+  "example_media_forum_replaced": "作者 {user} 更换了插件 {name} 的示例"
 }

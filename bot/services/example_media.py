@@ -208,6 +208,92 @@ async def schedule_example_media(bot, request_id: str, delay: int = EXAMPLE_MEDI
     return await publish_example_media(bot, request_id)
 
 
+def _posted(entry: dict[str, Any]) -> bool:
+    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+    return bool(payload.get("example_media_status") == "published" and payload.get("example_media_discussion_message_id"))
+
+
+def find_example_request(slug: str, user_id: int | None) -> dict[str, Any] | None:
+    from bot.services.publish import make_slug
+
+    target = str(slug or "").strip().lower()
+    if not target or not user_id:
+        return None
+    fallback = None
+    for entry in reversed(get_all_requests()):
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        if (
+            entry.get("status") != "published"
+            or entry.get("history_only")
+            or entry.get("type") not in {"new", "update"}
+            or int(payload.get("user_id") or 0) != int(user_id)
+        ):
+            continue
+        plugin = payload.get("plugin") if isinstance(payload.get("plugin"), dict) else {}
+        plugin_id = str(plugin.get("id") or "")
+        plugin_name = str(plugin.get("name") or "")
+        keys = {str(payload.get("update_slug") or ""), plugin_id, make_slug(plugin_id), make_slug(plugin_name)}
+        if target not in {key.lower() for key in keys if key}:
+            continue
+        if _posted(entry):
+            return entry
+        fallback = fallback or entry
+    return fallback
+
+
+def is_sending(entry: dict[str, Any]) -> bool:
+    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+    return payload.get("example_media_status") == "sending"
+
+
+async def replace_example_media(bot, request_id: str, media: list[dict[str, Any]]) -> None:
+    from aiogram.types import InputMediaPhoto, InputMediaVideo
+
+    from bot.helpers import _is_not_modified_error
+
+    entry = get_request_by_id(str(request_id or ""))
+    if not entry or entry.get("history_only") or entry.get("status") != "published":
+        return
+    payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+    if not _posted(entry):
+        if is_sending(entry):
+            return
+        update_request_payload(request_id, {
+            "comment_media": list(media),
+            "example_media_status": "pending",
+            "example_media_error": "",
+        })
+        await schedule_example_media(bot, request_id)
+        return
+    chat_id = payload.get("example_media_discussion_chat_id")
+    old_ids = [int(item) for item in payload.get("example_media_message_ids") or []]
+    kept: list[int] = []
+    for message_id, item in zip(old_ids, media):
+        cls = InputMediaVideo if item.get("type") == "video" else InputMediaPhoto
+        try:
+            await bot.edit_message_media(cls(media=item["file_id"]), chat_id=chat_id, message_id=message_id)
+        except Exception as exc:
+            if not _is_not_modified_error(exc):
+                logger.warning("event=example_media.edit_failed request_id=%s message_id=%s error=%s", request_id, message_id, exc)
+                break
+        kept.append(message_id)
+    for message_id in old_ids[len(kept):]:
+        try:
+            await bot.delete_message(chat_id, message_id)
+        except Exception as exc:
+            logger.warning("event=example_media.delete_failed request_id=%s message_id=%s error=%s", request_id, message_id, exc)
+    extra = media[len(kept):]
+    try:
+        if extra:
+            kept.extend(await send_media_group(
+                bot, chat_id, extra,
+                reply_to=payload.get("example_media_discussion_message_id"), raise_errors=True,
+            ))
+    except Exception as exc:
+        logger.error("event=example_media.replace_failed request_id=%s error=%s", request_id, exc)
+    update_request_payload(request_id, {"comment_media": list(media), "example_media_message_ids": kept})
+
+
 async def _worker(bot) -> None:
     while True:
         try:

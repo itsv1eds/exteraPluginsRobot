@@ -123,6 +123,9 @@ async def on_startup(bot: Bot) -> None:
     from bot.services.example_media import start_example_media_worker
     start_example_media_worker(bot)
 
+    from bot.services.forum_retry import start_forum_retry_worker
+    start_forum_retry_worker(bot)
+
     moderation_flow.start_vote_prompt_worker(bot)
 
     from bot.services.backup import start_backup_worker
@@ -155,6 +158,9 @@ async def on_shutdown(bot: Bot) -> None:
 
     from bot.services.example_media import stop_example_media_worker
     await stop_example_media_worker()
+
+    from bot.services.forum_retry import stop_forum_retry_worker
+    await stop_forum_retry_worker()
 
     await moderation_flow.stop_vote_prompt_worker()
 

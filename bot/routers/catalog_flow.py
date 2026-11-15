@@ -474,6 +474,7 @@ def _plugin_detail_view(user, plugin: Dict[str, Any], lang: str, back: str, sour
         lang,
         update_callback=f"profile:update:{token}" if own and not request else None,
         delete_callback=f"profile:delete:{token}" if own and not request else None,
+        examples_callback=f"profile:examples:{token}" if own and not request else None,
         request_callback=_request_callback(request) if request else None,
         subscribe_callback=None if notify_all_enabled else f"sub:toggle:{token}:{source}",
         subscribe_label=t("btn_unsubscribe" if subscribed else "btn_subscribe", lang),

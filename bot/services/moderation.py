@@ -570,9 +570,14 @@ async def send_request_to_forum(bot, entry: dict, text: str, file_path: str | No
                 bot, chat_id, comment_media,
                 topic_id=topic_id, reply_to=msg.message_id,
             )
-            if not media_ids:
-                raise RuntimeError("Failed to send request comment media")
-            sent_message_ids.extend(media_ids)
+            if media_ids:
+                sent_message_ids.extend(media_ids)
+            else:
+                logger.error(
+                    "event=submission.forum_media.failed request_id=%s count=%s",
+                    request_id,
+                    len(comment_media),
+                )
 
         actual_topic_id = int(getattr(msg, "message_thread_id", None) or topic_id)
         info = {
@@ -584,6 +589,8 @@ async def send_request_to_forum(bot, entry: dict, text: str, file_path: str | No
         payload_update: dict[str, object] = {"moderation_forum_message": info, "moderation_forum_text": text}
         if render_payload.get("update_notification_pending"):
             payload_update["update_notification_pending"] = False
+        if render_payload.get("forum_resend_pending"):
+            payload_update["forum_resend_pending"] = False
         head_ids = [i for i in sent_message_ids if i != int(msg.message_id)]
         if head_ids:
             info["extra_message_ids"] = head_ids

@@ -1112,7 +1112,7 @@ def save_joinly(data: Dict[str, Any]) -> None:
     _save_sync(_DOC_JOINLY, data)
 
 
-QUIZ_QUESTIONS_PER_RUN = 3
+QUIZ_QUESTIONS_PER_RUN = 6
 QUIZ_OPTIONS_PER_QUESTION = 4
 _QUIZ_SEED_FILE = ROOT / "quiz_seed.json"
 

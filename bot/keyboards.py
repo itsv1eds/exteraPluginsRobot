@@ -277,10 +277,10 @@ def quiz_start_kb(lang: str = "ru") -> InlineKeyboardMarkup:
 
 
 def comment_skip_kb(lang: str, has_content: bool = False, media_count: int = 0,
-                    required: bool = False, back: bool = False) -> InlineKeyboardMarkup:
+                    required: bool = False, back: bool = False, send_key: str = "btn_comment_send") -> InlineKeyboardMarkup:
     rows = []
     if has_content:
-        rows.append([_btn(t("btn_comment_send", lang, count=media_count),
+        rows.append([_btn(t(send_key, lang, count=media_count),
                           callback_data="comment:send", icon="send", style="success")])
         rows.append([_btn(t("btn_comment_reset", lang), callback_data="comment:reset", icon="delete", style="danger")])
     if not required:
@@ -331,6 +331,8 @@ def draft_edit_kb(
         rows.append([_btn(label, callback_data=f"{prefix}:edit:checked_on", icon="yes")])
     if include_file:
         rows.append([_btn(t("kb_field_file", lang), callback_data=f"{prefix}:edit:file", icon="file")])
+    if prefix in {"pend", "pendupd"}:
+        rows.append([_btn(t("kb_field_examples", lang), callback_data=f"{prefix}:edit:examples", icon="file")])
     rows.append([_btn(t("kb_field_category", lang), callback_data=f"{prefix}:edit:category", icon="plugin")])
     if include_not_before or prefix in {"draft", "pend"}:
         rows.append([_btn(t("btn_publish_not_before", lang), callback_data=f"{prefix}:not_before", icon="clock")])
@@ -480,6 +482,7 @@ def plugin_detail_kb(
     notify_all_callback: Optional[str] = None,
     notify_all_label: Optional[str] = None,
     request_callback: Optional[str] = None,
+    examples_callback: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     rows = []
     if link:
@@ -498,6 +501,8 @@ def plugin_detail_kb(
         ])
     if manage:
         rows.append(manage)
+    if examples_callback:
+        rows.append([_btn(t("btn_change_examples", lang), callback_data=examples_callback, icon="file")])
     if notify_all_callback:
         label = notify_all_label or t("btn_subscriptions", lang)
         rows.append([_btn(label, callback_data=notify_all_callback, icon="bell")])

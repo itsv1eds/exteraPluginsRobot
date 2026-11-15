@@ -60,7 +60,11 @@ from bot.services.submission import (
 )
 from bot.services.publish import build_channel_post
 from bot.services.admin_notifications import send_review_notifications
-from bot.services.moderation import can_accept_vote, can_vote_in_context, delete_forum_request_message, send_request_to_forum
+from bot.services.example_media import find_example_request, is_sending, replace_example_media
+from bot.services.moderation import (
+    can_accept_vote, can_vote_in_context, delete_forum_request_message, moderation_config, send_media_group,
+    send_request_to_forum,
+)
 from bot.services.versioning import get_min_supported_version, is_valid_version, meets_min_supported, normalize_version
 from bot.services.validation import (
     check_duplicate_pending,
@@ -92,7 +96,7 @@ from core.request_store import (
     update_request_payload,
     update_request_status,
 )
-from core.user_store import get_user_language, is_user_banned, set_user_language
+from core.user_store import get_user, get_user_language, is_user_banned, set_user_language, update_user
 from core.user_store import set_broadcast_enabled, set_paid_broadcast_disable
 
 router = Router(name="user-flow")
@@ -605,6 +609,7 @@ async def _notify_admins_request_updated(bot, entry: Dict[str, Any]) -> bool:
         await send_request_to_forum(bot, entry, text, file_path)
     except Exception:
         logger.warning("event=submission.notify_forum_update.failed request_id=%s", request_id, exc_info=True)
+        update_request_payload(request_id, {"forum_resend_pending": True})
         return False
     from core.storage import flush_documents
 
@@ -886,6 +891,21 @@ async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
     state_name = (await state.get_state() or "").split(":")[-1]
     prefix = data.get("draft_prefix")
 
+    if state_name == "entering_admin_comment" and data.get("pending_request_type") == "example_media":
+        await _discard_pending_comment_media_groups(cb)
+        slug = data.get("example_media_slug")
+        await state.update_data(pending_request_type=None, example_media_slug=None, pending_comment=None, pending_comment_media=[])
+        if slug:
+            from bot.routers.catalog_flow import _show_plugin_detail
+
+            await state.set_state(UserFlow.idle)
+            if await _show_plugin_detail(cb, state, slug, "my"):
+                await ack(cb, t("input_cancelled", lang))
+        else:
+            await _show_editor(cb, state, prefix, lang)
+            await ack(cb, t("input_cancelled", lang))
+        return
+
     if _returns_to_editor(state_name, data):
         if state_name == "entering_admin_comment":
             await _discard_pending_comment_media_groups(cb)
@@ -979,11 +999,17 @@ async def on_quiz_answer(cb: CallbackQuery, state: FSMContext) -> None:
 
     await state.update_data(quiz=None, quiz_index=0)
     if cb.from_user:
+        update_user(cb.from_user.id, quiz_passed_at=datetime.now(timezone.utc).isoformat())
+    await _begin_plugin_upload(cb, state, lang)
+    await ack(cb, t("quiz_passed", lang))
+
+
+async def _begin_plugin_upload(cb: CallbackQuery, state: FSMContext, lang: str) -> None:
+    if cb.from_user:
         discard_user_drafts(cb.from_user.id)
     await state.update_data(draft_request_id=None)
     await state.set_state(UserFlow.uploading_file)
     await answer(cb, t("upload_plugin", lang), cancel_kb(lang), "new")
-    await ack(cb, t("quiz_passed", lang))
 
 
 @router.callback_query(UserFlow.choosing_submission_type, F.data == "submit:plugin")
@@ -991,6 +1017,10 @@ async def on_submit_plugin(cb: CallbackQuery, state: FSMContext) -> None:
     if not await _ensure_not_banned(cb, state):
         return
     lang = await get_language(cb, state)
+    if cb.from_user and get_user(cb.from_user.id).get("quiz_passed_at"):
+        await _begin_plugin_upload(cb, state, lang)
+        await ack(cb)
+        return
     await state.set_state(UserFlow.passing_quiz)
     await answer(cb, t("quiz_intro", lang, count=QUIZ_QUESTIONS_PER_RUN), quiz_start_kb(lang), "new")
     await ack(cb)
@@ -1065,6 +1095,70 @@ async def _ask_request_comment(cb: CallbackQuery, state: FSMContext, payload: di
     await state.update_data(pending_comment=None, pending_comment_media=[], comment_required=comment_required, media_required=media_required)
     await answer(cb, t(prompt_key, lang, max=COMMENT_MEDIA_LIMIT),
                  comment_skip_kb(lang, required=True, back=request_type in {"new", "update"}), scene)
+
+
+async def _ask_example_media(cb: CallbackQuery, state: FSMContext, lang: str, slug: str | None = None) -> None:
+    await _discard_pending_comment_media_groups(cb)
+    await state.set_state(UserFlow.entering_admin_comment)
+    await state.update_data(
+        pending_request_type="example_media", example_media_slug=slug,
+        pending_comment=None, pending_comment_media=[], comment_required=False, media_required=True,
+    )
+    await _render_comment_state(cb, state, lang)
+
+
+async def _notify_example_media_replaced(bot, user, name: str, media: list) -> None:
+    try:
+        cfg = moderation_config()
+        caption = t("example_media_forum_replaced", "ru", user=user_mention(user.id, user.username), name=plain_html(name))
+        await send_media_group(bot, cfg["chat_id"], media, topic_id=cfg["topic_id"], caption=caption)
+    except Exception:
+        logger.warning("event=example_media.notify_failed user_id=%s", user.id, exc_info=True)
+
+
+async def _apply_example_media(cb: CallbackQuery, state: FSMContext, lang: str, media: list) -> None:
+    data = await state.get_data()
+    slug = data.get("example_media_slug")
+    media = list(media)[:COMMENT_MEDIA_LIMIT]
+    user = cb.from_user
+    await state.update_data(pending_request_type=None, example_media_slug=None, pending_comment=None, pending_comment_media=[])
+    if slug:
+        from bot.routers.catalog_flow import _show_plugin_detail
+
+        entry = find_example_request(slug, user.id)
+        await state.set_state(UserFlow.idle)
+        if not entry:
+            await cb.answer(t("example_media_unavailable", lang), show_alert=True)
+            await _show_plugin_detail(cb, state, slug, "my")
+            return
+        if is_sending(entry):
+            await cb.answer(t("example_media_busy", lang), show_alert=True)
+            await _show_plugin_detail(cb, state, slug, "my")
+            return
+        plugin = (entry.get("payload") or {}).get("plugin") or {}
+        spawn_background(replace_example_media(cb.bot, entry["id"], media))
+        spawn_background(_notify_example_media_replaced(cb.bot, user, str(plugin.get("name") or plugin.get("id") or slug), media))
+        if await _show_plugin_detail(cb, state, slug, "my"):
+            await ack(cb, t("example_media_saved", lang))
+        return
+
+    request_id = str(data.get("pending_request_id") or "")
+    if not acquire_request_lock(request_id):
+        await cb.answer(t("admin_request_processing", lang), show_alert=True)
+        return
+    try:
+        entry = _editable_own_request(request_id, user.id)
+        if not entry:
+            await state.set_state(UserFlow.idle)
+            await cb.answer(t("resubmit_expired", lang), show_alert=True)
+            return
+        updated = update_request_payload(request_id, {"comment_media": media}) or entry
+        await _notify_admins_request_updated(cb.bot, updated)
+    finally:
+        release_request_lock(request_id)
+    await state.update_data(comment_media=deepcopy(media))
+    await _show_editor(cb, state, data.get("draft_prefix") or "pend", lang)
+    await ack(cb, t("example_media_saved", lang))
 
 
 _PENDING_PREFIXES = {"pend", "pendupd"}
@@ -1189,6 +1283,23 @@ async def on_profile_delete(cb: CallbackQuery, state: FSMContext) -> None:
 
     await _ask_request_comment(cb, state, payload, "delete", "delete_sent", "ask_delete_reason", "delete",
                                comment_required=True, media_required=False)
+    await ack(cb)
+
+
+@router.callback_query(F.data.startswith("profile:examples:"))
+async def on_profile_examples(cb: CallbackQuery, state: FSMContext) -> None:
+    if not await _ensure_not_banned(cb, state):
+        return
+    lang = await get_language(cb, state)
+    slug = decode_slug(cb.data.split(":", 2)[2])
+    entry = find_example_request(slug, cb.from_user.id) if cb.from_user else None
+    if not entry:
+        await cb.answer(t("example_media_unavailable", lang), show_alert=True)
+        return
+    if is_sending(entry):
+        await cb.answer(t("example_media_busy", lang), show_alert=True)
+        return
+    await _ask_example_media(cb, state, lang, slug)
     await ack(cb)
 
 
@@ -1323,6 +1434,10 @@ async def on_update_edit(cb: CallbackQuery, state: FSMContext) -> None:
             return
         await state.update_data(category_selection=None)
         field = parts[2]
+        if field == "examples" and prefix == "pendupd":
+            await _ask_example_media(cb, state, lang)
+            await cb.answer()
+            return
         if field == "file" and prefix == "pendupd":
             await state.set_state(UserFlow.uploading_pending_file)
             await answer(cb, t("pending_upload_update_plugin", lang), cancel_kb(lang, back=True), None)
@@ -1702,6 +1817,11 @@ async def on_draft_edit(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(t("not_found", lang), show_alert=True)
         return
     await state.update_data(category_selection=None)
+
+    if field == "examples" and prefix == "pend":
+        await _ask_example_media(cb, state, lang)
+        await cb.answer()
+        return
 
     if field == "file" and prefix == "pend":
         await state.set_state(UserFlow.uploading_pending_file)
@@ -2098,6 +2218,15 @@ async def _render_comment_state(target, state: FSMContext, lang: str) -> None:
     data = await state.get_data()
     comment = str(data.get("pending_comment") or "").strip()
     media = data.get("pending_comment_media") or []
+    if data.get("pending_request_type") == "example_media":
+        key = "example_media_state" if media else "ask_example_media_replace"
+        await answer(
+            target,
+            t(key, lang, count=len(media), max=COMMENT_MEDIA_LIMIT),
+            comment_skip_kb(lang, bool(media), len(media), True, back=True, send_key="btn_example_media_save"),
+            "update",
+        )
+        return
     comment_required = bool(data.get("comment_required"))
     media_required = bool(data.get("media_required"))
     ready = bool(comment or media)
@@ -2161,6 +2290,12 @@ async def on_admin_comment_send(cb: CallbackQuery, state: FSMContext) -> None:
         return
     await _flush_pending_comment_media_groups(cb)
     data = await state.get_data()
+    if data.get("pending_request_type") == "example_media":
+        if not data.get("pending_comment_media"):
+            await cb.answer(t("submission_example_required", await get_language(cb, state)), show_alert=True)
+            return
+        await _apply_example_media(cb, state, await get_language(cb, state), data["pending_comment_media"])
+        return
     comment = str(data.get("pending_comment") or "").strip()
     if bool(data.get("comment_required")) and not comment:
         await cb.answer(t("delete_reason_required", await get_language(cb, state)), show_alert=True)

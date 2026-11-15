@@ -277,7 +277,7 @@
   "ask_update_example": "<b>Show what changed in this update</b>\n\nAttach 1 to {max} separate photos or videos for this version only, showing the changes. The update cannot be submitted without examples. Moderators will see them, and after publishing they will appear in the post comments.",
   "submission_example_required": "Attach at least one photo or video showing the plugin in action.",
   "btn_comment_send": "Send request",
-  "quiz_intro": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>Rules quiz</b>\n\nBefore submitting, answer {count} questions about the publishing rules.\nA wrong answer restarts the quiz with new questions.\n\nRules: https://t.me/exteraPluginsSup/93",
+  "quiz_intro": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>Rules quiz</b>\n\nBefore submitting, answer {count} questions about the publishing rules.\nA wrong answer restarts the quiz with new questions.\nThe quiz is taken only once.\n\nRules: https://t.me/exteraPluginsSup/93",
   "quiz_btn_start": "Start the quiz",
   "quiz_question": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>Question {current} of {total}</b>\n\n{text}",
   "quiz_wrong": "Wrong. Re-read the rules — the quiz will restart.",
@@ -881,5 +881,14 @@
   "kb_field_link": "Link",
   "payment_unknown": "This payment is no longer valid. Open the payment again in the bot.",
   "vote_public_label": "Public votes (via link, not counted toward the threshold)",
-  "backup_recipient_not_super": "Only super admins receive backups. Add this id to super admins first."
+  "backup_recipient_not_super": "Only super admins receive backups. Add this id to super admins first.",
+  "kb_field_examples": "Example media",
+  "btn_change_examples": "Change examples",
+  "btn_example_media_save": "Save examples",
+  "ask_example_media_replace": "<b>New usage examples</b>\n\nSend 1 to {max} photos or videos. They will replace the current examples.",
+  "example_media_state": "Files added: {count} of {max}. Send more or save.",
+  "example_media_saved": "Examples updated.",
+  "example_media_unavailable": "Examples of this plugin cannot be changed right now.",
+  "example_media_busy": "Examples are being posted right now, please try again later.",
+  "example_media_forum_replaced": "Author {user} replaced the examples of the plugin {name}"
 }

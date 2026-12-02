@@ -9,11 +9,12 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 
 from bot import limits
 from bot.formatting import plain_html, quote_html, split_html, telegram_html, user_mention
 from bot.helpers import fit_filename, get_uploads_dir, strip_html
+from bot.services.file_storage import file_fingerprint
 from bot.services.moderation import previous_rounds_text, send_media_group, vote_summary
 from bot.services.plugin_files import send_plugin_document
 from bot.services.publish import _cached_publish_file
@@ -189,22 +190,24 @@ async def _attachments(bot, chat_id, request_id, payload, state):
     anchor = state["parts"][0]["id"]
     link = _link(chat_id, anchor, f"Заявка {request_id}")
     item = payload.get("plugin") or payload.get("icon") or {}
-    raw = Path(item.get("file_path") or "")
-    source = raw.resolve() if raw.is_file() else None
-    if source and (not source.is_relative_to(get_uploads_dir().resolve()) or not plugin_extension(source)):
+    source = Path(item["file_path"]).resolve() if item.get("file_path") else None
+    if source and (not source.is_relative_to(get_uploads_dir().resolve()) or
+                   not (plugin_extension(source) or (payload.get("icon") and source.suffix.lower() == ".icons"))):
         source = None
     name = fit_filename(str(item.get("id") or "plugin"), payload_extension(item))
     file_id = _cached_publish_file(payload, name) or item.get("file_id")
-    stat = source.stat() if source else None
-    signature = [source.name, stat.st_size, stat.st_mtime_ns] if source else [file_id]
-    if (source or file_id) and state.get("file") != signature:
+    fingerprint = file_fingerprint(source) if source else None
+    signature = [source.name, *fingerprint] if fingerprint else [file_id]
+    if (fingerprint or file_id) and state.get("file") != signature:
         try:
             await send_plugin_document(
-                bot, chat_id, {**item, "file_path": str(source) if source else ""},
+                bot, chat_id, {**item, "file_path": str(source) if fingerprint else ""},
                 file_id=file_id, caption=f"#REQUEST_FILE\n{link}", parse_mode="HTML", disable_notification=True,
             )
         except TelegramBadRequest:
             await _post(bot, chat_id, f"#REQUEST_FILE\n{link}\nФайл недоступен по сохранённому идентификатору.")
+        except TelegramNetworkError:
+            logger.warning("event=archive_feed.file_timeout request_id=%s; treated as delivered", request_id)
         state["file"] = signature
         await asyncio.to_thread(archive_log.save_request_card, chat_id, request_id, state)
     media = [item for item in payload.get("comment_media") or [] if isinstance(item, dict) and item.get("file_id")]
@@ -214,6 +217,8 @@ async def _attachments(bot, chat_id, request_id, payload, state):
             await send_media_group(bot, chat_id, media, caption=f"#REQUEST_MEDIA\n{link}", raise_errors=True)
         except TelegramBadRequest:
             await _post(bot, chat_id, f"#REQUEST_MEDIA\n{link}\nПримеры недоступны по сохранённым идентификаторам.")
+        except TelegramNetworkError:
+            logger.warning("event=archive_feed.media_timeout request_id=%s; treated as delivered", request_id)
         state["media"] = signature
         await asyncio.to_thread(archive_log.save_request_card, chat_id, request_id, state)
 

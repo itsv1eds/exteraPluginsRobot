@@ -1,6 +1,7 @@
 import re
 import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,8 @@ from bot.formatting import join_plain, plain_html, strip_blockquote_tags, telegr
 from bot.helpers import blank_and_delete, fit_filename
 from bot.icons import emoji_html
 from bot.services.channel_text import editing_userbot, send_description, try_edit
+from bot.services.file_storage import file_available, materialize_file
+from bot.services.plugin_files import is_stale_file_id
 from core.storage import flush_documents, load_icons, load_plugins, load_updated, save_icons, save_plugins, save_updated
 from core.request_store import update_request_status
 from bot.cache import get_categories, invalidate, get_config
@@ -49,40 +52,45 @@ async def _send_channel_post(
     *,
     file_id: Optional[str] = None,
 ):
-    has_file = bool(file_path and Path(file_path).exists())
-    if not has_file and not file_id:
+    if not file_path and not file_id:
         return (await send_description(bot, channel_id, post_text or "—"))[0]
 
-    if not file_id and Path(file_path).stat().st_size > limits.BOT_UPLOAD_BYTES:
-        from userbot.client import UserbotClient
-        userbot = await UserbotClient.get_instance()
-        if not userbot:
-            raise ValueError("large_file_transfer_unavailable")
-        message = await userbot.send_plugin_file(channel_id, post_text, file_path, download_name or Path(file_path).name)
-        return SimpleNamespace(message_id=message.id)
-
-    document = file_id or (FSInputFile(file_path, filename=download_name) if download_name else FSInputFile(file_path))
     overflow = visible_html_length(post_text) > limits.CAPTION
-    userbot = await editing_userbot(post_text, caption=True) if overflow else None
     started = time.perf_counter()
-    while True:
-        try:
-            message = await bot.send_document(
-                channel_id, document, caption=None if overflow else post_text,
-                parse_mode=ParseMode.HTML,
-            )
-            break
-        except TelegramBadRequest as exc:
-            from bot.helpers import _is_too_long_error
+    async with (nullcontext(None) if file_id else materialize_file(bot, file_path)) as resolved:
+        if file_id:
+            document = file_id
+        else:
+            if not resolved or not Path(resolved).is_file():
+                raise FileNotFoundError(file_path)
+            if Path(resolved).stat().st_size > limits.BOT_UPLOAD_BYTES:
+                from userbot.client import UserbotClient
 
-            if file_id and has_file and any(marker in str(exc).lower() for marker in
-                                           ("wrong file", "file_id", "file identifier", "file reference")):
-                logger.info("event=publish.cached_file_invalid chat_id=%s", channel_id)
-                return await _send_channel_post(bot, channel_id, post_text, file_path, download_name)
-            if not _is_too_long_error(exc) or overflow:
-                raise
-            overflow = True
-            userbot = await editing_userbot(post_text, caption=True)
+                userbot = await UserbotClient.get_instance()
+                if not userbot:
+                    raise ValueError("large_file_transfer_unavailable")
+                message = await userbot.send_plugin_file(channel_id, post_text, resolved, download_name or Path(resolved).name)
+                return SimpleNamespace(message_id=message.id)
+            document = FSInputFile(resolved, filename=download_name)
+
+        userbot = await editing_userbot(post_text, caption=True) if overflow else None
+        while True:
+            try:
+                message = await bot.send_document(
+                    channel_id, document, caption=None if overflow else post_text,
+                    parse_mode=ParseMode.HTML,
+                )
+                break
+            except TelegramBadRequest as exc:
+                from bot.helpers import _is_too_long_error
+
+                if file_id and is_stale_file_id(exc) and file_available(file_path):
+                    logger.info("event=publish.cached_file_invalid chat_id=%s", channel_id)
+                    return await _send_channel_post(bot, channel_id, post_text, file_path, download_name)
+                if not _is_too_long_error(exc) or overflow:
+                    raise
+                overflow = True
+                userbot = await editing_userbot(post_text, caption=True)
     logger.info("event=publish.document_ready chat_id=%s message_id=%s source=%s duration_ms=%.0f",
                 channel_id, message.message_id, "cached" if file_id else "upload", (time.perf_counter() - started) * 1000)
     caption_started = time.perf_counter()
@@ -269,7 +277,7 @@ async def publish_plugin(
 ) -> Dict[str, Any]:
     payload = entry.get("payload", {})
     preparation_started = time.perf_counter()
-    await prepare_submission_categories(payload)
+    await prepare_submission_categories(payload, bot=bot)
     logger.info("event=publish.prepared request_id=%s duration_ms=%.0f", entry.get("id"),
                 (time.perf_counter() - preparation_started) * 1000)
     plugin = payload.get("plugin", {})
@@ -285,6 +293,8 @@ async def publish_plugin(
 
     post_text = build_channel_post(entry)
     file_path = plugin.get("file_path")
+    if not file_path:
+        raise FileNotFoundError("Publication file not found")
     slug = make_slug(plugin.get("name") or plugin.get("id"))
     download_name = fit_filename(str(plugin.get('id') or plugin.get('name') or 'plugin'), payload_extension(plugin))
 
@@ -341,7 +351,7 @@ async def update_plugin(
 
     payload = entry.get("payload", {})
     update_file = str((payload.get("plugin") or {}).get("file_path") or "")
-    if not update_file or not Path(update_file).is_file():
+    if not file_available(update_file):
         raise ValueError("Update file not found")
     current = find_plugin_by_slug(payload.get("update_slug") or old_catalog_entry.get("slug"))
     expected_id = str((payload.get("plugin") or {}).get("id") or "").strip()
@@ -349,7 +359,7 @@ async def update_plugin(
         old_catalog_entry = current
     if not categories_for(payload):
         payload.update(category_fields(old_catalog_entry))
-    await prepare_catalog_categories(payload, old_catalog_entry, userbot)
+    await prepare_catalog_categories(payload, old_catalog_entry, userbot, bot=bot, require_file=True)
     plugin = payload.get("plugin", {})
 
     old_message = old_catalog_entry.get("channel_message", {})
@@ -392,7 +402,10 @@ async def update_plugin(
         post_text = f"{post_text}\n\n{links_line}"
 
     download_name = fit_filename(str(plugin.get('id') or plugin.get('name') or 'plugin'), payload_extension(plugin))
-    result = await userbot.update_message(old_message_id, post_text, file_path, download_name)
+    async with materialize_file(bot, file_path) as resolved:
+        if not resolved or not Path(resolved).is_file():
+            raise FileNotFoundError(file_path)
+        result = await userbot.update_message(old_message_id, post_text, resolved, download_name)
     changed = result.get("updated", True) is not False
 
     update_catalog_entry(old_catalog_entry.get("slug"), entry, old_message_id, record_changelog=changed)
@@ -626,7 +639,7 @@ def update_catalog_entry(slug: str, entry: Dict[str, Any], message_id: int, *, r
             requirements.update({k: plugin.get(k) for k in ("app_version", "sdk_version", "elyx_version", "requirements", "requires")})
             p["format"] = plugin.get("format", "python")
             p["plugin_id"] = plugin.get("id") or p.get("plugin_id")
-            if plugin.get("file_id") or plugin.get("category_file_changed") or Path(plugin.get("file_path") or "").is_file():
+            if plugin.get("file_id") or plugin.get("category_file_changed") or file_available(plugin.get("file_path")):
                 p["file"] = {"file_id": plugin.get("file_id"), "file_name": fit_filename(str(plugin.get("id") or "plugin"), payload_extension(plugin)), "file_extension": payload_extension(plugin)}
             p["updated_at"] = datetime.utcnow().isoformat()
             

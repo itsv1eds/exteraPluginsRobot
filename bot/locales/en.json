@@ -587,6 +587,7 @@
   "notify_rework": "<tg-emoji emoji-id=\"5397808124725863783\">✏️</tg-emoji> <b>Submission sent back for changes</b>\n\n<b>Plugin:</b> {name}\n\n<b>Moderation comment:</b>\n<blockquote expandable>{comment}</blockquote>",
   "notify_rework_request": "Your submission is below. Fix the issues and press \"Resubmit\" — no need to fill in the file and description again.",
   "btn_resubmit": "Resubmit",
+  "btn_edit_request": "Edit submission",
   "resubmit_done": "<tg-emoji emoji-id=\"5395634613576049949\">✔️</tg-emoji> Submission resent for moderation",
   "resubmit_expired": "This submission is no longer available.",
   "notify_subscription_update": "Plugin {name} updated to <b>{version}</b>\n\n<b>What's new:</b>\n<blockquote expandable>{changelog}</blockquote>",

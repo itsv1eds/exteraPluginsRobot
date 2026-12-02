@@ -8,7 +8,6 @@ import logging
 from copy import deepcopy
 from time import monotonic
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from aiogram.enums import ParseMode
@@ -23,6 +22,7 @@ from bot.cache import (
 )
 from bot.context import get_lang
 from bot.helpers import blank_and_delete, link_preview_options, message_is_too_old
+from bot.services.file_storage import file_available
 from bot.keyboards import admin_appeal_decision_kb, admin_review_kb
 from bot.services.moderation import (
     forum_text_with_votes,
@@ -231,12 +231,14 @@ async def send_review_notification(bot, chat_id: int, entry: dict[str, Any], tex
         )
         sent_message_ids.append(int(msg.message_id))
         file_msg = None
-        if file_path and Path(file_path).exists():
+        item = payload.get("plugin") or payload.get("icon") or {}
+        moderation_file_id = payload.get("moderation_file_id")
+        if file_path and (moderation_file_id or item.get("file_id") or file_available(file_path)):
             file_msg = await send_plugin_document(
                 bot,
                 chat_id,
-                {**(entry.get("payload", {}).get("plugin") or {}), "file_path": file_path},
-                file_id=payload.get("moderation_file_id"),
+                {**item, "file_path": file_path},
+                file_id=moderation_file_id,
                 reply_to_message_id=msg.message_id,
                 allow_sending_without_reply=True,
                 disable_notification=True,

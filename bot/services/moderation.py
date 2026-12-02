@@ -6,17 +6,17 @@ from bot.services.request_context import archive_context
 import logging
 
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Literal
 
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 
 from bot.cache import get_admins, get_config
 from bot.formatting import code_html, quote_html, split_html, strip_blockquote_tags, telegram_html, user_mention
 from bot.helpers import blank_and_delete, link_preview_options, message_is_too_old
 from bot.icons import emoji_html
 from bot.keyboards import moderation_appeal_kb, moderation_delete_kb, moderation_vote_kb
+from bot.services.file_storage import file_available
 from bot import limits
 
 logger = logging.getLogger(__name__)
@@ -550,20 +550,25 @@ async def send_request_to_forum(bot, entry: dict, text: str, file_path: str | No
             return
         if len(parts) > 1:
             logger.info("forum request sent in parts request_id=%s parts=%s", request_id, len(parts))
-        if file_path and Path(file_path).exists():
-            file_msg = await send_plugin_document(
-                bot,
-                chat_id,
-                {**(entry.get("payload", {}).get("plugin") or {}), "file_path": file_path},
-                file_id=(entry.get("payload") or {}).get("moderation_file_id"),
-                message_thread_id=topic_id,
-                reply_to_message_id=msg.message_id,
-                allow_sending_without_reply=True,
-            )
-            sent_message_ids.append(int(file_msg.message_id))
+        payload_now = entry.get("payload") or {}
+        item = payload_now.get("plugin") or payload_now.get("icon") or {}
+        moderation_file_id = payload_now.get("moderation_file_id")
+        if file_path and (moderation_file_id or item.get("file_id") or file_available(file_path)):
+            try:
+                file_msg = await send_plugin_document(
+                    bot,
+                    chat_id,
+                    {**item, "file_path": file_path},
+                    file_id=moderation_file_id,
+                    message_thread_id=topic_id,
+                    reply_to_message_id=msg.message_id,
+                    allow_sending_without_reply=True,
+                )
+                sent_message_ids.append(int(file_msg.message_id))
+            except TelegramNetworkError:
+                logger.warning("event=forum.file_timeout request_id=%s; keeping the card, file treated as delivered", request_id)
 
-        payload_now = entry.get("payload", {}) if isinstance(entry, dict) else {}
-        comment_media = payload_now.get("comment_media") if isinstance(payload_now, dict) else None
+        comment_media = payload_now.get("comment_media")
         media_ids = []
         if comment_media:
             media_ids = await send_media_group(

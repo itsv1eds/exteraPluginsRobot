@@ -402,6 +402,7 @@ def get_request_by_callback_token(token: str) -> Optional[Dict[str, Any]]:
 def _relocate_request_files(entry: Dict[str, Any], subdir: str) -> None:
     try:
         from bot.helpers import get_uploads_subdir
+        from bot.services.file_storage import file_is_archived
     except Exception:
         return
     payload = entry.get("payload")
@@ -423,7 +424,7 @@ def _relocate_request_files(entry: Dict[str, Any], subdir: str) -> None:
             if not src.exists():
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() and not src.samefile(dest):
+            while (dest.exists() and not src.samefile(dest)) or (not dest.exists() and file_is_archived(dest)):
                 dest = dest_dir / f"{uuid4().hex[:8]}-{src.name}"
             if not dest.exists():
                 os.link(src, dest)

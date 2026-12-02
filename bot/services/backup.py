@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from core.storage import (
-    ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, LEGACY_SQLITE_PATH, SECRETS_PATH,
+    ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, DATA_DIR, LEGACY_SQLITE_PATH, SECRETS_PATH,
     flush_all, load_config, save_config,
 )
 from bot.cache import get_admins_super, get_config, invalidate
@@ -63,8 +64,12 @@ def cycle_interval(current_hours: int) -> int:
 
 
 def _include_upload(path: Path, relative: Path) -> bool:
+    from core.archive_log import ARCHIVE_PATH
+
     parts = {part.lower() for part in relative.parts}
     if parts & {"private", "sessions", "secrets", "backups"}:
+        return False
+    if any(part.startswith("dbbackup_") for part in parts):
         return False
     if any(part == ".env" or part.startswith(".env.") for part in parts):
         return False
@@ -73,7 +78,7 @@ def _include_upload(path: Path, relative: Path) -> bool:
         return False
     excluded = {
         Path(str(p) + suffix).resolve()
-        for p in (ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, LEGACY_SQLITE_PATH, SECRETS_PATH)
+        for p in (ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, LEGACY_SQLITE_PATH, SECRETS_PATH, ARCHIVE_PATH)
         for suffix in ("", "-wal", "-shm", "-journal")
     }
     return path.resolve() not in excluded
@@ -81,7 +86,7 @@ def _include_upload(path: Path, relative: Path) -> bool:
 
 def create_backup_zip(include_uploads: bool = False) -> Path:
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    tmp_dir = Path(tempfile.mkdtemp(prefix="dbbackup_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dbbackup_", dir=DATA_DIR))
     try:
         return _build_backup_zip(tmp_dir, ts, include_uploads)
     except Exception:
@@ -90,13 +95,12 @@ def create_backup_zip(include_uploads: bool = False) -> Path:
 
 
 def _database_sources() -> list[tuple[tuple[str, Path], ...]]:
-    from core.archive_log import ARCHIVE_PATH
     from core.audit_store import AUDIT_PATH
     from core.request_history import HISTORY_PATH
 
     groups = [(("catalog.sqlite3", CATALOG_SQLITE_PATH), ("admin.sqlite3", ADMIN_SQLITE_PATH))]
     groups += [((name, path),) for name, path in (
-        ("history.sqlite3", HISTORY_PATH), ("audit.sqlite3", AUDIT_PATH), ("archive.sqlite3", ARCHIVE_PATH),
+        ("history.sqlite3", HISTORY_PATH), ("audit.sqlite3", AUDIT_PATH),
     )]
     return [tuple(item for item in group if Path(item[1]).is_file()) for group in groups]
 
@@ -125,6 +129,7 @@ def _write_databases(zf: zipfile.ZipFile, group: tuple[tuple[str, Path], ...]) -
 
 
 def _build_backup_zip(tmp_dir: Path, ts: str, include_uploads: bool) -> Path:
+    from core.archive_log import ARCHIVE_PATH
     from core.storage import _data_snapshot_lock
 
     zip_path = tmp_dir / f"storage_backup_{ts}.zip"
@@ -140,15 +145,24 @@ def _build_backup_zip(tmp_dir: Path, ts: str, include_uploads: bool) -> Path:
         if include_uploads:
             try:
                 from bot.helpers import get_uploads_dir
+                from bot.services.file_storage import file_is_archived
+
                 uploads_dir = get_uploads_dir()
                 if uploads_dir.exists():
                     for f in sorted(uploads_dir.rglob("*")):
-                        if f.is_file() and not f.is_symlink():
-                            relative = f.relative_to(uploads_dir)
-                            if _include_upload(f, relative):
+                        relative = f.relative_to(uploads_dir)
+                        if f.is_symlink() or not _include_upload(f, relative):
+                            continue
+                        try:
+                            if stat.S_ISREG(f.stat().st_mode):
                                 zf.write(f, arcname=str(Path("uploads") / relative))
+                        except FileNotFoundError:
+                            if not file_is_archived(f):
+                                raise
             except Exception as exc:
                 raise RuntimeError("Unable to include uploads in backup") from exc
+        if ARCHIVE_PATH.is_file():
+            _write_databases(zf, (("archive.sqlite3", ARCHIVE_PATH),))
 
     os.chmod(zip_path, 0o600)
     return zip_path

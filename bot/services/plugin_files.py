@@ -10,45 +10,57 @@ from bot import limits
 from bot.helpers import blank_and_delete, fit_filename
 from core.plugin_formats import payload_extension, plugin_extension
 from bot.services.bot_mtproto import get_file_client
+from bot.services.file_storage import materialize_file
 
 logger = logging.getLogger(__name__)
 
+UPLOAD_TIMEOUT = 300
 
-def plugin_document(plugin: dict, file_id: str | None = None):
-    if file_id:
-        return file_id
-    path = Path(plugin.get("file_path") or "")
-    stored_id = file_id or plugin.get("file_id")
-    if path.is_file():
-        if path.stat().st_size > limits.BOT_UPLOAD_BYTES:
-            if stored_id:
-                return stored_id
-            raise ValueError("large_file_transfer_unavailable")
-        if not plugin_extension(path):
-            return FSInputFile(path)
-        name = fit_filename(str(plugin.get("id") or "plugin"), payload_extension(plugin))
-        return FSInputFile(path, filename=name)
-    return stored_id or None
+
+def is_stale_file_id(error: TelegramBadRequest) -> bool:
+    return any(marker in str(error).lower() for marker in ("wrong file", "file_id", "file identifier", "file reference"))
 
 
 async def send_plugin_document(bot, chat_id, plugin, *, file_id: str | None = None, **kwargs):
+    kwargs.setdefault("request_timeout", UPLOAD_TIMEOUT)
+    original = Path(plugin.get("file_path") or "")
+    stored_id = plugin.get("file_id")
+    if not file_id and stored_id:
+        try:
+            if not original.is_file() or original.stat().st_size > limits.BOT_UPLOAD_BYTES:
+                file_id = stored_id
+        except FileNotFoundError:
+            file_id = stored_id
+    stale_error = None
     if file_id:
         try:
-            return await bot.send_document(chat_id, document=plugin_document(plugin, file_id), **kwargs)
+            return await bot.send_document(chat_id, document=file_id, **kwargs)
         except TelegramBadRequest as exc:
-            if (not any(marker in str(exc).lower() for marker in ("wrong file", "file_id", "file identifier", "file reference"))
-                    or not Path(plugin.get("file_path") or "").is_file()):
+            if not is_stale_file_id(exc):
                 raise
-            plugin = {**plugin, "file_id": None}
-    path = Path(plugin.get("file_path") or "")
-    if not path.is_file() or path.stat().st_size <= limits.BOT_UPLOAD_BYTES or plugin.get("file_id"):
-        return await bot.send_document(chat_id, document=plugin_document(plugin), **kwargs)
+            stale_error = exc
+
+    async with materialize_file(bot, plugin.get("file_path")) as resolved:
+        path = Path(resolved or original)
+        if not path.is_file():
+            if stale_error is not None:
+                raise stale_error
+            raise FileNotFoundError(original)
+        name = (
+            fit_filename(str(plugin.get("id") or "plugin"), payload_extension(plugin))
+            if plugin_extension(original) else original.name
+        )
+        if path.stat().st_size <= limits.BOT_UPLOAD_BYTES:
+            return await bot.send_document(chat_id, document=FSInputFile(path, filename=name), **kwargs)
+        return await _send_large_document(bot, chat_id, plugin, path, name, **kwargs)
+
+
+async def _send_large_document(bot, chat_id, plugin, path, name, **kwargs):
     from telethon.tl.types import DocumentAttributeFilename
     from telethon.utils import pack_bot_file_id
 
     client = await get_file_client()
     entity = await _file_entity(client, bot, chat_id)
-    name = fit_filename(str(plugin.get("id") or "plugin"), payload_extension(plugin))
     caption = {"caption": kwargs["caption"], "parse_mode": kwargs.get("parse_mode")} if kwargs.get("caption") is not None else {}
     message = await asyncio.wait_for(client.send_file(
         entity, str(path), force_document=True, attributes=[DocumentAttributeFilename(name)],

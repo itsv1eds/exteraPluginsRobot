@@ -3,7 +3,6 @@ import html
 import logging
 import time
 from copy import deepcopy
-from pathlib import Path
 from typing import Any, Dict
 
 from aiogram.enums import ParseMode
@@ -18,6 +17,7 @@ from bot.languages import localized_value
 from bot.services.admin_notifications import finalize_admin_notify_messages, is_unreachable_chat
 from bot.services.audit import add_audit_event
 from bot.services.example_media import schedule_example_media
+from bot.services.file_storage import file_available
 from bot.services.moderation import delete_forum_request_message, with_author_vote_summary
 from bot.services.publish import publish_plugin, remove_plugin_entry, update_plugin
 from bot.texts import t
@@ -63,7 +63,7 @@ def validate_publication(entry: dict | None) -> list[str]:
         errors.append("Не указана версия")
     if not file_path:
         errors.append("Не указан путь к файлу")
-    elif not Path(file_path).is_file():
+    elif not file_available(file_path):
         errors.append(f"Файл не найден: {file_path}")
     if submission_type != "icon":
         if not (categories_for(payload) or categories_for(payload.get("old_plugin") or {})):

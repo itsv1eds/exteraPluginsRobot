@@ -9,7 +9,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
 
-from bot.services.plugin_files import send_plugin_document
+from bot.services.file_storage import file_available, materialize_file
+from bot.services.plugin_files import is_stale_file_id, send_plugin_document
 from core.plugin_formats import payload_extension
 from bot.services import reason_templates
 from bot.services.approval import (
@@ -453,9 +454,10 @@ async def _send_review_document(cb: CallbackQuery, entry: dict, reply_message) -
         return
     _drop_review_document(cb)
     payload = entry.get("payload", {}) if isinstance(entry.get("payload"), dict) else {}
-    plugin = dict(payload.get("plugin", {})) if isinstance(payload.get("plugin"), dict) else {}
+    item = payload.get("plugin") or payload.get("icon")
+    plugin = dict(item) if isinstance(item, dict) else {}
     stored_file_id = str(payload.get("moderation_file_id") or plugin.get("file_id") or "").strip()
-    if not stored_file_id and not Path(plugin.get("file_path") or "").is_file():
+    if not stored_file_id and not file_available(plugin.get("file_path")):
         return
     send_kwargs = {
         "disable_notification": True,
@@ -469,9 +471,7 @@ async def _send_review_document(cb: CallbackQuery, entry: dict, reply_message) -
                 _remember_review_document(cb, sent)
                 return
             except TelegramBadRequest as exc:
-                if not any(marker in str(exc).lower() for marker in ("wrong file", "file_id", "file identifier", "file reference")):
-                    raise
-                if not Path(plugin.get("file_path") or "").is_file():
+                if not is_stale_file_id(exc) or not file_available(plugin.get("file_path")):
                     raise
                 plugin["file_id"] = None
         sent = await send_plugin_document(cb.bot, cb.message.chat.id, plugin, **send_kwargs)
@@ -479,7 +479,7 @@ async def _send_review_document(cb: CallbackQuery, entry: dict, reply_message) -
         file_id = getattr(getattr(sent, "document", None), "file_id", None)
         current = get_request_by_id(str(entry.get("id") or ""))
         current_payload = (current.get("payload") or {}) if current else {}
-        current_plugin = current_payload.get("plugin") or {}
+        current_plugin = current_payload.get("plugin") or current_payload.get("icon") or {}
         if isinstance(file_id, str) and file_id and current_plugin.get("file_path") == plugin.get("file_path"):
             update_request_payload(str(entry["id"]), {"moderation_file_id": file_id})
     except Exception:
@@ -5426,14 +5426,17 @@ async def on_admin_catalog_submit(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(_tr(cb, "admin_userbot_unavailable"), show_alert=True)
         return
 
-    await prepare_catalog_categories(payload, plugin_entry, userbot)
+    await prepare_catalog_categories(payload, plugin_entry, userbot, bot=cb.bot)
     await state.update_data(edit_payload=payload, **category_fields(payload), category_selection=None)
     entry = {"payload": payload}
     post_text = build_channel_post(entry)
     file_path = payload.get("plugin", {}).get("file_path")
     from bot.helpers import fit_filename
     download_name = fit_filename(str(payload.get("plugin", {}).get("id") or "plugin"), payload_extension(payload.get("plugin") or {}))
-    await userbot.update_message(message_id, post_text, file_path, download_name)
+    async with materialize_file(cb.bot, file_path) as resolved:
+        if not resolved or not Path(resolved).is_file():
+            raise ValueError("Update file not found")
+        await userbot.update_message(message_id, post_text, str(resolved), download_name)
     update_catalog_entry(slug, entry, message_id)
     from core.storage import flush_documents
     await flush_documents("plugins")
@@ -6340,10 +6343,11 @@ async def _notify_author_rework(bot, entry: dict, comment: str) -> None:
         t("notify_rework", author_lang, name=plain_html(item.get("name") or "—"), comment=reason),
         entry, author_lang,
     )
-    resubmit_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=t("btn_resubmit", author_lang),
-                             callback_data=f"resub:{request_callback_token(request_id)}", style="success"),
-    ]])
+    token = request_callback_token(request_id)
+    resubmit_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t("btn_edit_request", author_lang), callback_data=f"pendreq:{token}", style="primary")],
+        [InlineKeyboardButton(text=t("btn_resubmit", author_lang), callback_data=f"resub:{token}", style="success")],
+    ])
 
     async def deliver(factory):
         while True:
@@ -6362,7 +6366,7 @@ async def _notify_author_rework(bot, entry: dict, comment: str) -> None:
             ))
         file_id = str(item.get("file_id") or payload.get("moderation_file_id") or "").strip()
         file_path = str(item.get("file_path") or "").strip()
-        if file_id or (file_path and Path(file_path).is_file()):
+        if file_id or file_available(file_path):
             try:
                 await deliver(lambda: send_plugin_document(
                     bot, user_id, item, file_id=file_id or None,

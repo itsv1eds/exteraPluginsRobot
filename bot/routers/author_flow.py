@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, Message
 
 from bot.context import get_lang
 from bot.helpers import ack
@@ -14,7 +13,9 @@ from bot.formatting import plain_html, strip_blockquote_tags, telegram_html, use
 from bot.menu_owner import MenuOwnerMiddleware
 from bot.services.audit import add_audit_event
 from bot.services.dialogs import register_dialog_message, has_dialog_media, send_dialog_message
+from bot.services.file_storage import file_available
 from bot.services.moderation import moderation_config, request_title
+from bot.services.plugin_files import send_plugin_document
 from bot.states import UserFlow
 from bot.texts import t
 from core.request_store import get_request_by_id, update_request_payload, update_request_status
@@ -27,15 +28,13 @@ logger = logging.getLogger(__name__)
 _APPEAL_MIN_LEN = 40
 
 
-def _question_plugin_context(entry: dict | None) -> tuple[str, str | None, str]:
+def _question_plugin_context(entry: dict | None) -> tuple[str, dict]:
     payload = entry.get("payload") if isinstance(entry, dict) and isinstance(entry.get("payload"), dict) else {}
-    plugin = payload.get("plugin") if isinstance(payload.get("plugin"), dict) else {}
+    item = payload.get("plugin") or payload.get("icon")
+    plugin = dict(item) if isinstance(item, dict) else {}
     description = str(payload.get("description_ru") or payload.get("description_en") or plugin.get("description") or "—")
-    file_path = str(plugin.get("file_path") or "").strip()
-    file_id = str(payload.get("moderation_file_id") or plugin.get("file_id") or "").strip()
-    if file_path and Path(file_path).exists() and Path(file_path).stat().st_size <= 50 * 1024 * 1024:
-        return description, file_path, ""
-    return description, None, file_id
+    plugin["file_id"] = str(payload.get("moderation_file_id") or plugin.get("file_id") or "").strip()
+    return description, plugin
 
 
 def _own_request(cb: CallbackQuery, request_id: str) -> dict | None:
@@ -104,7 +103,7 @@ async def on_moderation_contact_text(message: Message, state: FSMContext) -> Non
         return
 
     cfg = moderation_config()
-    description, file_path, file_id = _question_plugin_context(entry)
+    description, plugin = _question_plugin_context(entry)
     body = t(
         "modcontact_forum", "ru",
         name=plain_html(request_title(entry) if entry else slug),
@@ -124,18 +123,9 @@ async def on_moderation_contact_text(message: Message, state: FSMContext) -> Non
         await state.set_state(UserFlow.idle)
         return
     try:
-        if file_path:
-            await message.bot.send_document(
-                cfg["chat_id"],
-                FSInputFile(file_path),
-                message_thread_id=cfg["topic_id"],
-                reply_to_message_id=delivered.message_id,
-                allow_sending_without_reply=True,
-            )
-        elif file_id:
-            await message.bot.send_document(
-                cfg["chat_id"],
-                file_id,
+        if plugin.get("file_id") or file_available(plugin.get("file_path")):
+            await send_plugin_document(
+                message.bot, cfg["chat_id"], plugin,
                 message_thread_id=cfg["topic_id"],
                 reply_to_message_id=delivered.message_id,
                 allow_sending_without_reply=True,

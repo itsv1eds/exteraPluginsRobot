@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import resource
+import stat
 import time
 from collections import Counter
 from contextvars import ContextVar
@@ -19,9 +20,13 @@ from aiogram.types import BufferedInputFile, InputFile
 
 from bot.cache import get_config
 from bot.helpers import get_uploads_dir
+from bot.limits import BOT_DOWNLOAD_BYTES
+from bot.services.file_storage import (
+    ArchiveIntegrityError, download_verified_message_parts, download_verified_parts,
+    is_managed_upload, preserve_local_file, stat_signature,
+)
 from core import archive_log, memory
 from core.storage_layout import DATA_DIR
-from core.plugin_formats import plugin_extension
 
 
 logger = logging.getLogger(__name__)
@@ -30,7 +35,7 @@ action_actor = ContextVar("archive_action_actor", default=None)
 _worker = None
 _readable_worker = None
 _handler = None
-_file_part_bytes = 40 * 1024 * 1024
+_file_part_bytes = BOT_DOWNLOAD_BYTES
 _events_interval = 60
 _file_interval = 60
 _resources_interval = 300
@@ -62,9 +67,12 @@ def channel_ids() -> tuple[int, int]:
     return readable, technical if technical != readable else 0
 
 
+def is_private_archive_channel(chat) -> bool:
+    return chat.type == "channel" and not chat.username and not getattr(chat, "active_usernames", None)
+
+
 async def validate_archive_channel(bot, chat_id: int) -> bool:
-    chat = await bot.get_chat(chat_id)
-    if chat.type != "channel" or chat.username or getattr(chat, "active_usernames", None):
+    if not is_private_archive_channel(await bot.get_chat(chat_id)):
         return False
     member = await bot.get_chat_member(chat_id, bot.id)
     return member.status == "creator" or (member.status == "administrator" and bool(member.can_post_messages))
@@ -252,30 +260,34 @@ def _resources():
 
 
 def _scan_files(seen):
-    root = get_uploads_dir()
-    known = archive_log.known_files()
+    root = get_uploads_dir().resolve()
+    known = archive_log.upload_signatures()
+    rows = []
     for path in root.rglob("*"):
         relative = path.relative_to(root)
-        if any(part.startswith((".", "submission-")) for part in relative.parts) or relative.parts[0] == "media" or not plugin_extension(path) or path.is_symlink() or not path.is_file():
+        if not is_managed_upload(relative):
             continue
         try:
-            stat = path.stat()
-            signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            if seen.get(path) == signature:
-                continue
-            if (str(relative), stat.st_size) in known:
-                seen[path] = signature
+            value = path.lstat()
+            signature = stat_signature(value)
+            if not stat.S_ISREG(value.st_mode) or known.get(str(relative)) == signature:
                 continue
             with path.open("rb") as source:
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
-                _drop_cache(source)
-            current = path.stat()
-            if (current.st_ino, current.st_size, current.st_mtime_ns) != signature:
+                if stat_signature(os.fstat(source.fileno())) != signature:
+                    continue
+                inode = value.st_dev, value.st_ino
+                digest, previous = seen.get(inode, (None, None))
+                if previous != signature:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    _drop_cache(source)
+            if stat_signature(path.lstat()) != signature:
                 continue
-            archive_log.record_file(relative, digest, stat.st_size)
-            seen[path] = signature
-        except FileNotFoundError:
+            seen[inode] = digest, signature
+            rows.append((str(relative), digest, value.st_size, value.st_mtime_ns, signature))
+        except OSError:
             continue
+    archive_log.record_upload_paths(rows)
+    seen.clear()
 
 
 async def _send_events(bot, chat_id):
@@ -297,7 +309,7 @@ async def _send_events(bot, chat_id):
     counts = Counter(row[1] for row in rows)
     caption = f"Журнал · #{first}–{last}\n" + " · ".join(f"{kind} {count}" for kind, count in counts.items())
     compressed = await asyncio.to_thread(gzip.compress, data, compresslevel=3)
-    await bot.send_document(chat_id, BufferedInputFile(compressed, filename=f"events-{first}-{last}.jsonl.gz"), caption=caption, parse_mode=None, disable_notification=True)
+    await bot.send_document(chat_id, BufferedInputFile(compressed, filename=f"events-{first}-{last}.jsonl.gz"), caption=caption, parse_mode=None, disable_notification=True, request_timeout=300)
     await asyncio.to_thread(archive_log.advance, chat_id, "events", last)
     return True
 
@@ -347,26 +359,22 @@ def _prune_delivered(readable_chat_id, chat_id):
         archive_log.compact()
 
 
-def _open_file_part(relative, digest, size, part):
-    root = get_uploads_dir().resolve()
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root):
-        raise ValueError("archive path escapes uploads")
-    for source in (path, path.parent / "versions" / digest / path.name):
-        if source.is_symlink() or not source.is_file() or source.stat().st_size != size:
-            continue
-        stream = source.open("rb")
-        try:
-            matches = hashlib.file_digest(stream, "sha256").hexdigest() == digest
-            _drop_cache(stream)
-            if matches:
-                stream.seek(part * _file_part_bytes)
-                return stream
-        except BaseException:
-            stream.close()
-            raise
+def _open_upload(path, signature):
+    value = path.lstat()
+    if not stat.S_ISREG(value.st_mode) or stat_signature(value) != signature:
+        raise OSError("archive source changed")
+    stream = path.open("rb")
+    if stat_signature(os.fstat(stream.fileno())) != signature:
         stream.close()
-    raise FileNotFoundError(relative)
+        raise OSError("archive source changed")
+    return stream
+
+
+def _matches_local(path, signature, digest):
+    with _open_upload(path, signature) as stream:
+        matches = hashlib.file_digest(stream, "sha256").hexdigest() == digest
+        _drop_cache(stream)
+        return matches
 
 
 class ArchiveFilePart(InputFile):
@@ -387,25 +395,68 @@ class ArchiveFilePart(InputFile):
 
 
 async def _send_file(bot, chat_id):
-    row = await asyncio.to_thread(archive_log.next_file, chat_id, _file_part_bytes, time.time())
+    row = await asyncio.to_thread(archive_log.next_upload_path, time.time())
     if not row:
         return False
-    number, digest, relative, size, done = row
-    try:
-        stream = await asyncio.to_thread(_open_file_part, relative, digest, size, done)
-    except OSError:
-        await asyncio.to_thread(archive_log.retry_file, number, time.time() + 900)
-        logger.warning("event=archive.local_file_unavailable file_id=%s", number)
+    number, relative, digest, size, signature = row
+    root = get_uploads_dir().resolve()
+    path = root / relative
+    if not is_managed_upload(Path(relative)) or not path.is_relative_to(root) or path.resolve() != path:
+        await asyncio.to_thread(archive_log.retry_upload_path, relative, signature, time.time() + 900)
         return False
-    count = max(1, (size + _file_part_bytes - 1) // _file_part_bytes)
-    name = Path(relative).name
-    filename = name if count == 1 else f"{digest[:12]}-{done + 1:03d}-of-{count:03d}.part"
-    caption = f"Файл #{number} · {done + 1}/{count}\n{name}\nSHA-256 {digest}"
-    with stream:
-        document = ArchiveFilePart(stream, min(_file_part_bytes, size - done * _file_part_bytes), filename)
-        await bot.send_document(chat_id, document, caption=caption, parse_mode=None, disable_notification=True)
-    await asyncio.to_thread(archive_log.advance, chat_id, f"file:{number}", done + 1)
-    return True
+    sent = False
+    try:
+        try:
+            local = path.lstat()
+        except FileNotFoundError:
+            await asyncio.to_thread(archive_log.finish_upload_path, relative, signature)
+            return False
+        if stat_signature(local) != signature:
+            raise OSError("archive source changed")
+        part_bytes, verified = await asyncio.to_thread(archive_log.begin_upload_copy, chat_id, digest, _file_part_bytes)
+        parts = await asyncio.to_thread(archive_log.upload_parts, chat_id, digest)
+        count = max(1, (size + part_bytes - 1) // part_bytes)
+        if not await validate_archive_channel(bot, chat_id):
+            logger.warning("event=archive.channel_not_private_or_not_writable chat_id=%s", chat_id)
+            return False
+        if len(parts) < count:
+            part = len(parts)
+            offset = part * part_bytes
+            length = min(part_bytes, size - offset)
+            filename = path.name if count == 1 else f"{digest[:12]}-{part + 1:03d}-of-{count:03d}.part"
+            caption = f"Файл #{number} · {part + 1}/{count}\n{path.name}\nSHA-256 {digest}"
+            with _open_upload(path, signature) as stream:
+                stream.seek(offset)
+                document = ArchiveFilePart(stream, length, filename)
+                message = await bot.send_document(chat_id, document, caption=caption, parse_mode=None,
+                                                  disable_notification=True, request_timeout=300)
+            receipt = getattr(message, "document", None)
+            if (not receipt or not receipt.file_id or not message.message_id
+                    or receipt.file_size not in (None, length) or message.chat.id != chat_id):
+                raise ArchiveIntegrityError("archive document receipt is invalid")
+            await asyncio.to_thread(archive_log.record_upload_part, chat_id, digest, part, length, message.message_id, receipt.file_id)
+            parts.append((part, length, message.message_id, receipt.file_id))
+            sent = True
+        if len(parts) == count:
+            try:
+                await download_verified_parts(bot, parts, digest, size)
+            except (ArchiveIntegrityError, TelegramBadRequest):
+                if not verified:
+                    await asyncio.to_thread(archive_log.discard_unverified_upload_copy, chat_id, digest)
+                    raise
+                await download_verified_message_parts(bot, chat_id, parts, digest, size)
+            await asyncio.to_thread(archive_log.verify_upload_copy, chat_id, digest)
+            async with preserve_local_file(path):
+                if not await asyncio.to_thread(_matches_local, path, signature, digest) or stat_signature(path.lstat()) != signature:
+                    raise OSError("archive source changed")
+                path.unlink()
+            await asyncio.to_thread(archive_log.finish_upload_path, relative, signature)
+    except TelegramRetryAfter:
+        raise
+    except Exception as exc:
+        await asyncio.to_thread(archive_log.retry_upload_path, relative, signature, time.time() + 900)
+        logger.warning("event=archive.file_retry type=%s", type(exc).__name__)
+    return sent
 
 
 async def _run(bot):

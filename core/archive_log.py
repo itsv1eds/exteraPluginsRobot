@@ -66,6 +66,21 @@ def connection():
                         channel_id INTEGER NOT NULL, request_id TEXT NOT NULL, state TEXT NOT NULL,
                         PRIMARY KEY (channel_id, request_id)
                     );
+                    CREATE TABLE IF NOT EXISTS upload_paths (
+                        path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+                        signature TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 1, retry_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS upload_paths_pending ON upload_paths (mtime_ns DESC, path) WHERE pending=1;
+                    CREATE TABLE IF NOT EXISTS upload_copies (
+                        channel_id INTEGER NOT NULL, sha256 TEXT NOT NULL, part_bytes INTEGER NOT NULL,
+                        verified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (channel_id, sha256)
+                    );
+                    CREATE INDEX IF NOT EXISTS upload_copies_verified ON upload_copies (sha256) WHERE verified=1;
+                    CREATE TABLE IF NOT EXISTS upload_parts (
+                        channel_id INTEGER NOT NULL, sha256 TEXT NOT NULL, part INTEGER NOT NULL,
+                        size INTEGER NOT NULL, message_id INTEGER NOT NULL, file_id TEXT NOT NULL,
+                        PRIMARY KEY (channel_id, sha256, part)
+                    );
                 """)
                 if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(media)")}:
                     conn.execute("ALTER TABLE media ADD COLUMN source TEXT")
@@ -102,6 +117,93 @@ def known_files():
         return {(path, size) for path, size in conn.execute("SELECT path, size FROM files")}
 
 
+def upload_signatures():
+    with connection() as conn:
+        return dict(conn.execute("SELECT path, signature FROM upload_paths"))
+
+
+def record_upload_paths(rows):
+    with connection() as conn:
+        conn.executemany("INSERT OR IGNORE INTO files (path, sha256, size) VALUES (?,?,?)", (row[:3] for row in rows))
+        conn.executemany("""
+            INSERT INTO upload_paths (path, sha256, size, mtime_ns, signature) VALUES (?,?,?,?,?)
+            ON CONFLICT (path) DO UPDATE SET sha256=excluded.sha256, size=excluded.size, mtime_ns=excluded.mtime_ns,
+                signature=excluded.signature, pending=1, retry_at=0
+            WHERE upload_paths.signature<>excluded.signature
+        """, rows)
+
+
+def next_upload_path(now):
+    with connection() as conn:
+        return conn.execute("""
+            SELECT files.id, uploads.path, uploads.sha256, uploads.size, uploads.signature
+            FROM upload_paths AS uploads JOIN files ON files.sha256=uploads.sha256
+            WHERE uploads.pending=1 AND uploads.retry_at<=? ORDER BY uploads.mtime_ns DESC, uploads.path LIMIT 1
+        """, (now,)).fetchone()
+
+
+def retry_upload_path(path, signature, when):
+    with connection() as conn:
+        conn.execute("UPDATE upload_paths SET retry_at=? WHERE path=? AND signature=?", (when, path, signature))
+
+
+def finish_upload_path(path, signature):
+    with connection() as conn:
+        conn.execute("UPDATE upload_paths SET pending=0 WHERE path=? AND signature=?", (path, signature))
+
+
+def begin_upload_copy(channel_id, digest, part_bytes):
+    with connection() as conn:
+        conn.execute("INSERT OR IGNORE INTO upload_copies (channel_id, sha256, part_bytes) VALUES (?,?,?)",
+                     (channel_id, digest, part_bytes))
+        return conn.execute("SELECT part_bytes, verified FROM upload_copies WHERE channel_id=? AND sha256=?",
+                            (channel_id, digest)).fetchone()
+
+
+def record_upload_part(channel_id, digest, part, size, message_id, file_id):
+    with connection() as conn:
+        conn.execute("""
+            INSERT OR IGNORE INTO upload_parts (channel_id, sha256, part, size, message_id, file_id) VALUES (?,?,?,?,?,?)
+        """, (channel_id, digest, part, size, message_id, file_id))
+
+
+def _upload_parts(conn, channel_id, digest):
+    return conn.execute("""
+        SELECT part, size, message_id, file_id FROM upload_parts WHERE channel_id=? AND sha256=? ORDER BY part
+    """, (channel_id, digest)).fetchall()
+
+
+def upload_parts(channel_id, digest):
+    with connection() as conn:
+        return _upload_parts(conn, channel_id, digest)
+
+
+def verify_upload_copy(channel_id, digest):
+    with connection() as conn:
+        conn.execute("UPDATE upload_copies SET verified=1 WHERE channel_id=? AND sha256=?", (channel_id, digest))
+
+
+def discard_unverified_upload_copy(channel_id, digest):
+    with connection() as conn:
+        if conn.execute("DELETE FROM upload_copies WHERE channel_id=? AND sha256=? AND verified=0",
+                        (channel_id, digest)).rowcount:
+            conn.execute("DELETE FROM upload_parts WHERE channel_id=? AND sha256=?", (channel_id, digest))
+
+
+def verified_upload_path(path):
+    with connection() as conn:
+        return conn.execute("""
+            SELECT path.sha256, path.size, path.mtime_ns, path.signature FROM upload_paths AS path
+            WHERE path.path=? AND EXISTS (SELECT 1 FROM upload_copies AS copy WHERE copy.sha256=path.sha256 AND copy.verified=1)
+        """, (path,)).fetchone()
+
+
+def verified_upload_copies(digest):
+    with connection() as conn:
+        channels = conn.execute("SELECT channel_id FROM upload_copies WHERE sha256=? AND verified=1", (digest,)).fetchall()
+        return [(channel, _upload_parts(conn, channel, digest)) for channel, in channels]
+
+
 def position(channel_id, stream):
     with connection() as conn:
         row = conn.execute("SELECT position FROM delivery WHERE channel_id=? AND stream=?", (channel_id, stream)).fetchone()
@@ -130,7 +232,8 @@ def compact(min_waste_bytes=32 * 1024 * 1024):
     with connection() as conn:
         size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
         live = sum(conn.execute(f"SELECT COALESCE(SUM(length({column})), 0) + COUNT(*) * 64 FROM {table}").fetchone()[0]
-                   for table, column in (("events", "payload"), ("files", "path"), ("media", "file_id"), ("request_cards", "state")))
+                   for table, column in (("events", "payload"), ("files", "path"), ("media", "file_id"), ("request_cards", "state"),
+                                         ("upload_paths", "path"), ("upload_copies", "sha256"), ("upload_parts", "file_id")))
     if size - live < min_waste_bytes:
         return False
     with closing(sqlite3.connect(ARCHIVE_PATH, timeout=15, isolation_level=None)) as conn:

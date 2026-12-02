@@ -587,6 +587,7 @@
   "notify_rework": "<tg-emoji emoji-id=\"5397808124725863783\">✏️</tg-emoji> <b>Заявка отправлена на доработку</b>\n\n<b>Плагин:</b> {name}\n\n<b>Комментарий модерации:</b>\n<blockquote expandable>{comment}</blockquote>",
   "notify_rework_request": "Ваша заявка ниже. Исправьте замечания и нажмите «Переотправить» — файл и описание заполнять заново не нужно.",
   "btn_resubmit": "Переотправить",
+  "btn_edit_request": "Редактировать заявку",
   "resubmit_done": "<tg-emoji emoji-id=\"5395634613576049949\">✔️</tg-emoji> Заявка переотправлена на модерацию",
   "resubmit_expired": "Эта заявка уже неактуальна.",
   "notify_subscription_update": "Плагин {name} обновился до версии <b>{version}</b>\n\n<b>Что нового:</b>\n<blockquote expandable>{changelog}</blockquote>",

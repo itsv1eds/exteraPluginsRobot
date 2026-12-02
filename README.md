@@ -110,14 +110,19 @@ runtime credentials and sessions separately on the server.
 `archive.sqlite3` holds the durable journal. Under **Settings → Channels**,
 super-admins can set two private channels. The moderation log shows request
 cards, decisions and tagged actions. The technical archive receives compressed
-JSON Lines batches and original files. Large files are split into numbered parts
-with a common SHA-256. The bot needs permission to post in both channels. Enter
-`0` to pause either feed. Events and files remain on the server and delivery
-resumes after a restart.
-Set `archive.data_quota_bytes` to the hosting storage limit to pause background
-media downloads before the volume fills. Pending media stay queued.
-Submitted requests, expired drafts, votes, decisions and uploaded versions are
-retained permanently.
+JSON Lines batches and uploaded plugin and iconpack files. Large files are split
+into numbered parts with a common SHA-256. The bot needs permission to post in
+both channels. Enter `0` to pause either feed.
+
+The bot records Telegram document references in `archive.sqlite3` and removes
+local upload copies after downloading the archived parts and verifying their
+size and SHA-256. Files awaiting verification stay on disk. Requests for an
+archived file download it into temporary storage when needed. Existing uploads
+migrate in the background as the bot verifies each file.
+
+Include `archive.sqlite3` in database backups and retain the posts in the
+private technical channel to keep archived uploads recoverable.
+Submitted requests, expired drafts, votes and decisions are retained permanently.
 
 ## Userbot authorization (one-time)
 A Telegram Premium userbot publishes catalog posts (custom emoji, larger

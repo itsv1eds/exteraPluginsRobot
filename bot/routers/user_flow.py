@@ -1,13 +1,10 @@
 import asyncio
 import html
 import logging
-import os
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import unquote
-from uuid import uuid4
 
 from aiogram import F, Router
 from aiogram.enums import ParseMode
@@ -25,7 +22,7 @@ from aiogram.types import (
 from bot.context import get_language, get_lang
 from bot.languages import normalize_language
 from bot.callback_tokens import decode_slug
-from core.plugin_formats import plugin_extension, plugin_file_limit
+from core.plugin_formats import plugin_file_limit
 from core.categories import CATEGORY_KEYS, MAX_CATEGORIES, categories_for, category_fields
 from bot import limits
 from bot.formatting import plain_html, strip_blockquote_tags, telegram_html, user_mention
@@ -2375,8 +2372,16 @@ async def _finalize_submission(
         payload["comment_media"] = list(media)[:COMMENT_MEDIA_LIMIT]
 
     if request_type in {"new", "update"} and payload.get("plugin"):
-        if await prepare_submission_categories(payload):
-            payload["moderation_file_id"] = None
+        try:
+            if await prepare_submission_categories(payload, bot=target.bot):
+                payload["moderation_file_id"] = None
+        except FileNotFoundError:
+            message = t("pending_replacement_missing", lang)
+            if isinstance(target, CallbackQuery):
+                await target.answer(message, show_alert=True)
+            else:
+                await target.answer(message)
+            return
 
     if request_type == "update":
         user_id = payload.get("user_id")
@@ -2595,16 +2600,16 @@ async def on_update_note(message: Message, state: FSMContext) -> None:
         if not valid:
             await message.answer(_submission_error_text(error, lang, plugin_min=plugin.get("min_version") or ""))
             return
-        path = Path(plugin.get("file_path") or "")
-        if not path.is_file():
+        path = plugin.get("file_path")
+        if not path:
             await message.answer(t("pending_replacement_missing", lang))
             return
-        if changed and str(path) == str((payload.get("plugin") or {}).get("file_path") or ""):
-            replacement = path.with_name(f"edit-{uuid4().hex}.{plugin_extension(path)}")
-            await asyncio.to_thread(os.link, path, replacement)
-            plugin["file_path"] = str(replacement)
-            plugin["file_id"] = None
-        await prepare_submission_categories(candidate)
+        copy_file = changed and path == (payload.get("plugin") or {}).get("file_path")
+        try:
+            await prepare_submission_categories(candidate, bot=message.bot, copy_file=copy_file)
+        except FileNotFoundError:
+            await message.answer(t("pending_replacement_missing", lang))
+            return
         current = _editable_own_request(req_id, message.from_user.id if message.from_user else None)
         if not current or (baseline and baseline != _request_edit_fingerprint(current.get("payload") or {})):
             await message.answer(t("pending_request_changed", lang))

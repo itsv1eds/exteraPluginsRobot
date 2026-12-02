@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from core.plugin_parser import PluginParseError, parse_plugin_file
 from core.plugin_formats import ELYX_EXTENSIONS, plugin_extension, plugin_file_limit
 from core.categories import categories_for, category_fields
 from core.plugin_metadata import write_plugin_categories
+from bot.services.file_storage import file_available, file_is_archived, materialize_file, preserve_local_file
 from bot.services.plugin_files import download_large_plugin
 from bot.helpers import get_uploads_subdir, sanitize_filename
 from bot.formatting import plain_html
@@ -124,33 +126,60 @@ def build_submission_payload(
     }
 
 
-async def prepare_submission_categories(payload: Dict[str, Any]) -> bool:
+async def prepare_submission_categories(
+    payload: Dict[str, Any], *, bot: Bot | None = None, copy_file: bool = False,
+) -> bool:
     keys = categories_for(payload)
     if not keys:
         keys = categories_for(payload.get("old_plugin") or {})
     if not keys:
         raise PluginParseError("Choose at least one plugin category")
-    payload.update(category_fields(keys))
     plugin = payload.get("plugin") or {}
-    path = plugin.get("file_path")
+    path = str(plugin.get("file_path") or "")
+    staged_path = None
     changed = False
-    if path and Path(path).is_file():
-        changed = await asyncio.to_thread(write_plugin_categories, path, keys, versions_dir=Path(path).parent / "versions")
+    if path and not copy_file:
+        async with preserve_local_file(path):
+            if Path(path).is_file() and not file_is_archived(path):
+                changed = await asyncio.to_thread(write_plugin_categories, path, keys, versions_dir=Path(path).parent / "versions")
+                path = ""
+    if path:
+        async with materialize_file(bot, path) as resolved:
+            if not resolved or not Path(resolved).is_file():
+                raise FileNotFoundError(path)
+            uploads = Path(path).parent
+            uploads.mkdir(parents=True, exist_ok=True)
+            extension = plugin_extension(path)
+            with tempfile.TemporaryDirectory(prefix="submission-", dir=uploads) as directory:
+                temporary = Path(directory) / Path(path).name
+                await asyncio.to_thread(shutil.copy2, resolved, temporary)
+                changed = await asyncio.to_thread(write_plugin_categories, temporary, keys, versions_dir=uploads / "versions")
+                if changed or copy_file:
+                    staged_path = uploads / _unique_upload_name(plugin.get("id") or "plugin", extension)
+                    temporary.replace(staged_path)
+    payload.update(category_fields(keys))
     plugin["categories"] = keys
-    if changed:
+    if staged_path is not None:
+        plugin["file_path"] = str(staged_path)
+    if changed or copy_file:
         plugin["file_id"] = None
-        plugin["category_file_changed"] = True
         payload.pop("moderation_file_id", None)
+    if changed:
+        plugin["category_file_changed"] = True
     payload["plugin"] = plugin
     return changed
 
 
-async def prepare_catalog_categories(payload: Dict[str, Any], catalog: Dict[str, Any], userbot) -> None:
+async def prepare_catalog_categories(
+    payload: Dict[str, Any], catalog: Dict[str, Any], userbot, *, bot: Bot | None = None, require_file: bool = False,
+) -> None:
     plugin = payload.setdefault("plugin", {})
     if not categories_for(payload):
         payload.update(category_fields(catalog))
-    path = Path(plugin.get("file_path") or "")
-    if not path.is_file():
+    path = plugin.get("file_path")
+    if not file_available(path):
+        if require_file:
+            raise FileNotFoundError(path or "Update file not found")
         file = catalog.get("file") or {}
         message_id = file.get("message_id") or (catalog.get("channel_message") or {}).get("message_id")
         entity = await userbot.get_publish_entity()
@@ -173,7 +202,8 @@ async def prepare_catalog_categories(payload: Dict[str, Any], catalog: Dict[str,
             temporary.replace(path)
         plugin.update(id=metadata.id, file_path=str(path), file_extension=extension, file_id=None,
                       format="elyx" if extension in ELYX_EXTENSIONS else "python", category_file_changed=True)
+        payload.pop("moderation_file_id", None)
         plugin.setdefault("app_version", metadata.app_version)
         for key, value in metadata.optional.items():
             plugin.setdefault(key, value)
-    await prepare_submission_categories(payload)
+    await prepare_submission_categories(payload, bot=bot)

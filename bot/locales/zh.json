@@ -587,6 +587,7 @@
   "notify_rework": "<tg-emoji emoji-id=\"5397808124725863783\">✏️</tg-emoji> <b>申请需要修改</b>\n\n<b>插件：</b>{name}\n\n<b>审核意见：</b>\n<blockquote expandable>{comment}</blockquote>",
   "notify_rework_request": "下方是你的申请。请根据意见修改后点击“重新提交”，无需重新填写文件和描述。",
   "btn_resubmit": "重新提交",
+  "btn_edit_request": "编辑申请",
   "resubmit_done": "<tg-emoji emoji-id=\"5395634613576049949\">✔️</tg-emoji> 申请已重新提交审核",
   "resubmit_expired": "此申请已不可用。",
   "notify_subscription_update": "插件 {name} 已更新至 <b>{version}</b>\n\n<b>更新内容：</b>\n<blockquote expandable>{changelog}</blockquote>",

@@ -76,7 +76,7 @@ async def stop_log_worker() -> None:
             _log_task.cancel()
 
 
-BOT_COMMANDS = {"start", "admin", "lang", "new", "settings", "unlockchat", "help", "cancel"}
+BOT_COMMANDS = {"start", "admin", "lang", "new", "settings", "unlockchat", "help", "cancel", "wrapped"}
 
 _COMMAND_RE = re.compile(r"^/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)")
 

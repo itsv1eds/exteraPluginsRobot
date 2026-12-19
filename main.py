@@ -14,6 +14,7 @@ from bot.services.archive import ArchiveApiMiddleware, start_archive, stop_archi
 
 from bot.cache import get_config, preload_cache
 from bot.routers import admin_flow, author_flow, catalog_flow, dialog_flow, inline_flow, user_flow, joinly_flow, moderation_flow, poster_flow
+from bot.wrapped import router as wrapped_router
 from bot.middlewares import (
     RequestCallbackMiddleware,
     CallbackAckWatchdogMiddleware,
@@ -222,6 +223,7 @@ async def main() -> None:
     dp.include_router(admin_flow.router)
     dp.include_router(moderation_flow.router)
     dp.include_router(poster_flow.router)
+    dp.include_router(wrapped_router)
     dp.include_router(user_flow.router)
     dp.include_router(catalog_flow.router)
     dp.include_router(joinly_flow.router)

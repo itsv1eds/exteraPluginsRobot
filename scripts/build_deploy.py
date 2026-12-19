@@ -10,6 +10,7 @@ ROOT_FILES = ("main.py", "auth.py", "requirements.txt", "Dockerfile", "docker-co
 SOURCE_DIRECTORIES = ("core", "bot", "userbot", "scripts")
 LOCAL_SCRIPTS = {"seed_test_catalog.py", "restore_request_history.py"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+DATA_ASSET_SUFFIXES = {".json", ".png", ".ttf", ".otf"}
 
 
 def deployment_files(root: Path = ROOT) -> list[Path]:
@@ -27,6 +28,12 @@ def deployment_files(root: Path = ROOT) -> list[Path]:
         if not (root / directory).is_dir() or (root / directory).is_symlink():
             raise ValueError(f"Missing resource directory or symlink: {root / directory}")
     files.extend((root / "bot/locales").rglob("*.json"))
+    wrapped_locales = root / "bot/wrapped/locales"
+    if wrapped_locales.is_dir() and not wrapped_locales.is_symlink():
+        files.extend(wrapped_locales.rglob("*.json"))
+    wrapped_data = root / "bot/wrapped/data"
+    if wrapped_data.is_dir() and not wrapped_data.is_symlink():
+        files.extend(path for path in wrapped_data.rglob("*") if path.suffix.lower() in DATA_ASSET_SUFFIXES)
     files.extend(path for path in (root / "img").rglob("*") if path.suffix.lower() in IMAGE_SUFFIXES)
     for path in files:
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):

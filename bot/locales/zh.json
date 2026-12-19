@@ -891,5 +891,10 @@
   "example_media_saved": "示例已更新。",
   "example_media_unavailable": "目前无法更改此插件的示例。",
   "example_media_busy": "示例正在发布中，请稍后再试。",
-  "example_media_forum_replaced": "作者 {user} 更换了插件 {name} 的示例"
+  "example_media_forum_replaced": "作者 {user} 更换了插件 {name} 的示例",
+  "request_update_cooldown": "您已为此申请提交过一次更新。下次更新将在 {remaining} 后可用。",
+  "request_update_limit_reached": "已达到申请更新次数上限（{max}/{max}）。无法再更新此申请。",
+  "duration_hours_minutes": "{hours}小时{minutes}分",
+  "duration_hours": "{hours}小时",
+  "duration_minutes": "{minutes}分"
 }

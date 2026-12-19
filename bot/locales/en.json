@@ -891,5 +891,10 @@
   "example_media_saved": "Examples updated.",
   "example_media_unavailable": "Examples of this plugin cannot be changed right now.",
   "example_media_busy": "Examples are being posted right now, please try again later.",
-  "example_media_forum_replaced": "Author {user} replaced the examples of the plugin {name}"
+  "example_media_forum_replaced": "Author {user} replaced the examples of the plugin {name}",
+  "request_update_cooldown": "You have already sent an update for this submission. The next update will be available in {remaining}.",
+  "request_update_limit_reached": "Submission update limit reached ({max} of {max}). This submission can no longer be updated.",
+  "duration_hours_minutes": "{hours}h {minutes}m",
+  "duration_hours": "{hours}h",
+  "duration_minutes": "{minutes}m"
 }

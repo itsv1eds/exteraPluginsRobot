@@ -891,5 +891,10 @@
   "example_media_saved": "Примеры обновлены.",
   "example_media_unavailable": "Для этого плагина сейчас нельзя изменить примеры.",
   "example_media_busy": "Примеры сейчас публикуются, попробуйте чуть позже.",
-  "example_media_forum_replaced": "Автор {user} заменил примеры плагина {name}"
+  "example_media_forum_replaced": "Автор {user} заменил примеры плагина {name}",
+  "request_update_cooldown": "Вы уже отправляли обновление этой заявки. Следующее обновление будет доступно через {remaining}.",
+  "request_update_limit_reached": "Достигнут лимит обновлений заявки ({max} из {max}). Больше обновлять эту заявку нельзя.",
+  "duration_hours_minutes": "{hours} ч {minutes} мин",
+  "duration_hours": "{hours} ч",
+  "duration_minutes": "{minutes} мин"
 }

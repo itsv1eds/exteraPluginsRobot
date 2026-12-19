@@ -42,12 +42,18 @@ from bot.keyboards import (
     draft_lang_kb,
     language_kb,
     main_menu_kb,
+    pending_readonly_kb,
     submit_type_kb,
     user_plugins_kb,
 )
 from core.storage import QUIZ_QUESTIONS_PER_RUN, build_quiz
 from bot.cache import get_admins, get_admins_plugins, get_categories
-from bot.services.approval import approval_status_text, can_edit_request
+from bot.services.approval import (
+    approval_status_text,
+    can_edit_request,
+    record_user_request_update,
+    request_update_limit_message,
+)
 from bot.services.request_context import author_context, forum_request_text_and_file
 from bot.services.submission import (
     PluginData,
@@ -590,6 +596,39 @@ def _editable_own_request(request_id: str, user_id: int | None) -> dict | None:
     return None
 
 
+def _pending_update_request_for_slug(user_id: int | None, slug: str) -> dict | None:
+    normalized = str(slug or "").strip()
+    if not user_id or not normalized:
+        return None
+    for entry in get_user_requests(int(user_id)):
+        if (
+            entry.get("status") == "pending"
+            and entry.get("type") == "update"
+            and str((entry.get("payload") or {}).get("update_slug") or "").strip() == normalized
+        ):
+            return entry
+    return None
+
+
+def _pending_request_update_blocked(entry: dict | None, lang: str) -> str | None:
+    if entry and (entry.get("payload") or {}).get("update_notification_pending"):
+        return None
+    return request_update_limit_message(entry, lang)
+
+
+async def _reject_blocked_pending_edit(cb: CallbackQuery, state: FSMContext, prefix: str, lang: str) -> bool:
+    request_id = str((await state.get_data()).get("pending_request_id") or "")
+    entry = _editable_own_request(request_id, cb.from_user.id if cb.from_user else None)
+    if not entry:
+        return False
+    limit_msg = _pending_request_update_blocked(entry, lang)
+    if not limit_msg:
+        return False
+    await cb.answer(limit_msg, show_alert=True)
+    await _show_editor(cb, state, prefix, lang)
+    return True
+
+
 def _request_edit_fingerprint(payload: dict) -> str:
     normalized = {**payload, **category_fields(payload)}
     return ":".join((
@@ -1059,6 +1098,13 @@ async def on_choose_plugin_update(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(t("not_found", lang), show_alert=True)
         return
 
+    existing = _pending_update_request_for_slug(cb.from_user.id if cb.from_user else None, slug)
+    if existing:
+        limit_msg = request_update_limit_message(existing, lang)
+        if limit_msg:
+            await cb.answer(limit_msg, show_alert=True)
+            return
+
     current_version = plugin.get("ru", {}).get("version") or "?"
     await state.update_data(update_slug=slug, old_plugin=plugin, old_version=current_version, **category_fields(plugin), category_selection=None,
                             update_from_profile=False)
@@ -1149,6 +1195,11 @@ async def _apply_example_media(cb: CallbackQuery, state: FSMContext, lang: str, 
             await state.set_state(UserFlow.idle)
             await cb.answer(t("resubmit_expired", lang), show_alert=True)
             return
+        limit_msg = _pending_request_update_blocked(entry, lang)
+        if limit_msg:
+            await cb.answer(limit_msg, show_alert=True)
+            await _show_editor(cb, state, data.get("draft_prefix") or "pend", lang)
+            return
         updated = update_request_payload(request_id, {"comment_media": media}) or entry
         await _notify_admins_request_updated(cb.bot, updated)
     finally:
@@ -1177,14 +1228,24 @@ async def _show_editor(target: CallbackQuery | Message, state: FSMContext, prefi
     if prefix in _PENDING_PREFIXES:
         entry = get_request_by_id(str(data.get("pending_request_id") or "")) or {}
         status = approval_status_text(entry, lang) if entry else ""
-        if status:
-            text = f"{status}\n\n{text}"
-        kb = draft_edit_kb(
-            prefix, t("btn_save_changes", lang),
-            include_checked_on=False,
-            include_delete=entry.get("status") in _WITHDRAWABLE_REQUEST_STATUSES,
-            include_file=True, include_back=True, back_callback="profile", lang=lang,
-        )
+        limit_msg = _pending_request_update_blocked(entry, lang) if entry else None
+        header_parts = [part for part in (status, limit_msg) if part]
+        if header_parts:
+            text = "\n\n".join(header_parts) + f"\n\n{text}"
+        if limit_msg:
+            kb = pending_readonly_kb(
+                prefix,
+                include_delete=entry.get("status") in _WITHDRAWABLE_REQUEST_STATUSES,
+                lang=lang,
+                back_callback="profile",
+            )
+        else:
+            kb = draft_edit_kb(
+                prefix, t("btn_save_changes", lang),
+                include_checked_on=False,
+                include_delete=entry.get("status") in _WITHDRAWABLE_REQUEST_STATUSES,
+                include_file=True, include_back=True, back_callback="profile", lang=lang,
+            )
         scene = "update" if is_update else "profile"
     else:
         kb = draft_edit_kb(prefix, t("btn_send_to_admin", lang), include_cancel=True, include_checked_on=False, lang=lang)
@@ -1205,6 +1266,10 @@ async def _ask_request_update_note(cb: CallbackQuery, state: FSMContext, request
     entry = _editable_own_request(request_id, cb.from_user.id if cb.from_user else None)
     if not entry:
         await cb.answer(t("resubmit_expired", lang), show_alert=True)
+        return
+    limit_msg = _pending_request_update_blocked(entry, lang)
+    if limit_msg:
+        await cb.answer(limit_msg, show_alert=True)
         return
     await _stage_pending_changes(state)
     await state.update_data(update_note_request_id=request_id)
@@ -1312,6 +1377,13 @@ async def on_profile_update(cb: CallbackQuery, state: FSMContext) -> None:
     if not plugin:
         await cb.answer(t("not_found", lang), show_alert=True)
         return
+
+    existing = _pending_update_request_for_slug(cb.from_user.id if cb.from_user else None, slug)
+    if existing:
+        limit_msg = request_update_limit_message(existing, lang)
+        if limit_msg:
+            await cb.answer(limit_msg, show_alert=True)
+            return
 
     current_version = plugin.get("ru", {}).get("version") or "?"
     await state.update_data(update_slug=slug, old_plugin=plugin, old_version=current_version, **category_fields(plugin), category_selection=None,
@@ -1425,6 +1497,8 @@ async def on_update_edit(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(t("not_found", lang), show_alert=True)
         return
     action = parts[1]
+    if prefix == "pendupd" and action != "back" and await _reject_blocked_pending_edit(cb, state, prefix, lang):
+        return
     if action == "edit":
         if len(parts) != 3:
             await cb.answer(t("not_found", lang), show_alert=True)
@@ -1813,6 +1887,8 @@ async def on_draft_edit(cb: CallbackQuery, state: FSMContext) -> None:
     if prefix != (await state.get_data()).get("draft_prefix", "draft"):
         await cb.answer(t("not_found", lang), show_alert=True)
         return
+    if prefix == "pend" and await _reject_blocked_pending_edit(cb, state, prefix, lang):
+        return
     await state.update_data(category_selection=None)
 
     if field == "examples" and prefix == "pend":
@@ -1858,6 +1934,8 @@ async def on_draft_not_before(cb: CallbackQuery, state: FSMContext) -> None:
         return
     prefix = cb.data.split(":", 1)[0]
     lang = await get_language(cb, state)
+    if prefix == "pend" and await _reject_blocked_pending_edit(cb, state, prefix, lang):
+        return
     await state.update_data(draft_prefix=prefix)
     await state.set_state(UserFlow.entering_publish_not_before)
     await answer(cb, t("publish_not_before_prompt", lang), cancel_kb(lang, back=True), None)
@@ -2419,6 +2497,15 @@ async def _finalize_submission(
 
             if existing_updates:
                 keep = existing_updates[0]
+                limit_msg = request_update_limit_message(keep, lang)
+                if limit_msg:
+                    await state.set_state(UserFlow.idle)
+                    await state.update_data(draft_request_id=None)
+                    if isinstance(target, CallbackQuery):
+                        await target.answer(limit_msg, show_alert=True)
+                    else:
+                        await target.answer(limit_msg)
+                    return
                 keep_id = keep.get("id")
                 keep_payload = keep.get("payload", {}) if isinstance(keep.get("payload"), dict) else {}
 
@@ -2436,6 +2523,7 @@ async def _finalize_submission(
                     "usage_ru": _prefer(keep_payload.get("usage_ru"), payload.get("usage_ru")),
                     "usage_en": _prefer(keep_payload.get("usage_en"), payload.get("usage_en")),
                     **category_fields(categories_for(payload) or categories_for(keep_payload)),
+                    **record_user_request_update(keep_payload),
                 }
 
                 if keep_id:
@@ -2614,6 +2702,19 @@ async def on_update_note(message: Message, state: FSMContext) -> None:
         if not current or (baseline and baseline != _request_edit_fingerprint(current.get("payload") or {})):
             await message.answer(t("pending_request_changed", lang))
             return
+        if current.get("status") != "rework" and not (
+            not changed and (current.get("payload") or {}).get("update_notification_pending")
+        ):
+            limit_msg = request_update_limit_message(current, lang)
+            if limit_msg:
+                await state.update_data(
+                    update_note_request_id=None,
+                    pending_request_changes=None,
+                    pending_request_fingerprint=None,
+                )
+                await state.set_state(UserFlow.idle)
+                await message.answer(limit_msg)
+                return
         from bot.services.moderation import reset_vote_round_fields
 
         previous_status = current["status"]
@@ -2625,6 +2726,8 @@ async def on_update_note(message: Message, state: FSMContext) -> None:
             "moderation_file_id": None, "moderation_file_name": None,
             "moderation_pending_votes": {},
         })
+        if previous_status != "rework" and changed:
+            updates.update(record_user_request_update(current.get("payload")))
         if changed or previous_status == "rework":
             updates.update(reset_vote_round_fields(current["payload"], after_rework=previous_status == "rework"))
         if previous_status != "pending":

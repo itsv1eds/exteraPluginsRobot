@@ -15,7 +15,70 @@ logger = logging.getLogger(__name__)
 SCHEDULE_TIMEZONE = timezone(timedelta(hours=5))
 APPROVABLE_STATUSES = frozenset({"pending", "error", "rework", "rejected"})
 EDITABLE_REQUEST_STATUSES = frozenset({"pending", "error", "rework", "approved", "scheduled"})
+MAX_USER_REQUEST_UPDATES = 2
+USER_REQUEST_UPDATE_COOLDOWN = timedelta(hours=48)
 _notifications_in_flight: set[tuple[str, str]] = set()
+
+
+def _parse_utc(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+
+
+def request_update_limit_status(
+    entry: dict | None,
+    now: datetime | None = None,
+) -> tuple[str | None, datetime | None]:
+    if not isinstance(entry, dict) or entry.get("status") == "rework":
+        return None, None
+    payload = entry.get("payload") or {}
+    count = int(payload.get("user_update_count") or 0)
+    if count >= MAX_USER_REQUEST_UPDATES:
+        return "limit_reached", None
+    if count >= 1:
+        last_at = _parse_utc(payload.get("last_user_update_at"))
+        if last_at is not None:
+            current = now or datetime.now(timezone.utc)
+            current = current.replace(tzinfo=current.tzinfo or timezone.utc).astimezone(timezone.utc)
+            available_at = last_at + USER_REQUEST_UPDATE_COOLDOWN
+            if current < available_at:
+                return "cooldown", available_at
+    return None, None
+
+
+def format_update_cooldown(available_at: datetime, lang: str, now: datetime | None = None) -> str:
+    current = now or datetime.now(timezone.utc)
+    current = current.replace(tzinfo=current.tzinfo or timezone.utc).astimezone(timezone.utc)
+    target = available_at.replace(tzinfo=available_at.tzinfo or timezone.utc).astimezone(timezone.utc)
+    seconds = max(1, int((target - current).total_seconds()))
+    total_minutes = max(1, (seconds + 59) // 60)
+    hours, minutes = divmod(total_minutes, 60)
+    if hours and minutes:
+        return t("duration_hours_minutes", lang, hours=hours, minutes=minutes)
+    if hours:
+        return t("duration_hours", lang, hours=hours)
+    return t("duration_minutes", lang, minutes=minutes)
+
+
+def request_update_limit_message(entry: dict | None, lang: str, now: datetime | None = None) -> str | None:
+    reason, available_at = request_update_limit_status(entry, now=now)
+    if reason == "limit_reached":
+        return t("request_update_limit_reached", lang, max=MAX_USER_REQUEST_UPDATES)
+    if reason == "cooldown" and available_at is not None:
+        return t("request_update_cooldown", lang, remaining=format_update_cooldown(available_at, lang, now=now))
+    return None
+
+
+def record_user_request_update(payload: dict | None, now: datetime | None = None) -> dict:
+    current = now or datetime.now(timezone.utc)
+    current = current.replace(tzinfo=current.tzinfo or timezone.utc).astimezone(timezone.utc)
+    count = int((payload or {}).get("user_update_count") or 0) + 1
+    return {"user_update_count": count, "last_user_update_at": current.isoformat()}
 
 
 def is_plugin_request(entry: dict | None) -> bool:

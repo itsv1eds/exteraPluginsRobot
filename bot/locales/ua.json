@@ -891,5 +891,10 @@
   "example_media_saved": "Приклади оновлено.",
   "example_media_unavailable": "Для цього плагіна зараз не можна змінити приклади.",
   "example_media_busy": "Приклади зараз публікуються, спробуйте трохи пізніше.",
-  "example_media_forum_replaced": "Автор {user} замінив приклади плагіна {name}"
+  "example_media_forum_replaced": "Автор {user} замінив приклади плагіна {name}",
+  "request_update_cooldown": "Ви вже надсилали оновлення цієї заявки. Наступне оновлення буде доступне через {remaining}.",
+  "request_update_limit_reached": "Досягнуто ліміту оновлень заявки ({max} з {max}). Більше оновлювати цю заявку не можна.",
+  "duration_hours_minutes": "{hours} год {minutes} хв",
+  "duration_hours": "{hours} год",
+  "duration_minutes": "{minutes} хв"
 }

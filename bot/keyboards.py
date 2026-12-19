@@ -352,6 +352,19 @@ def draft_edit_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def pending_readonly_kb(
+    prefix: str,
+    include_delete: bool = False,
+    lang: str = "ru",
+    back_callback: str = "profile",
+) -> InlineKeyboardMarkup:
+    rows = []
+    if include_delete:
+        rows.append([_btn(t("btn_delete", lang), callback_data=f"{prefix}:delete", icon="delete", style="danger")])
+    rows.append([_back(lang, back_callback)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def draft_lang_kb(prefix: str, field: str, lang: str = "ru") -> InlineKeyboardMarkup:
     back_cb = "adm:cancel" if prefix.startswith("adm") else f"{prefix}:back"
     return InlineKeyboardMarkup(inline_keyboard=[

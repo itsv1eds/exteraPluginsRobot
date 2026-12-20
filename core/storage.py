@@ -25,6 +25,7 @@ ROOT = _layout.ROOT
 SQLITE_PATH = _layout.SQLITE_PATH
 
 _CONFIG_META_KEY = "app_config"
+_RULES_META_KEY = "rules_catalog"
 
 _DOC_PLUGINS = "plugins"
 _DOC_ICONS = "icons"
@@ -321,8 +322,8 @@ def _get_meta_json(conn: sqlite3.Connection, key: str, default: Dict[str, Any]) 
     return parsed if isinstance(parsed, dict) else dict(default)
 
 
-def _set_meta_json(conn: sqlite3.Connection, key: str, value: Dict[str, Any]) -> None:
-    payload = value if isinstance(value, dict) else {}
+def _set_meta_json(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    payload = value if isinstance(value, (dict, list)) else {}
     _set_meta_value(conn, key, json.dumps(payload, ensure_ascii=False))
 
 
@@ -1208,6 +1209,28 @@ def load_dialogs() -> Dict[str, Any]:
 
 def save_dialogs(data: Dict[str, Any]) -> None:
     _save_sync(_DOC_DIALOGS, data)
+
+
+def load_rules_doc() -> Optional[list[dict]]:
+    _ensure_db()
+    with _data_snapshot_lock, _db_lock, closing(_connect()) as conn:
+        raw = _get_meta_value(conn, _RULES_META_KEY)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def save_rules_doc(rules: list[dict]) -> None:
+    payload = [dict(item) for item in rules if isinstance(item, dict)] if isinstance(rules, list) else []
+    _ensure_db()
+    with _data_snapshot_lock, _db_lock, closing(_connect()) as conn, conn:
+        _set_meta_json(conn, _RULES_META_KEY, payload)
 
 
 async def flush_all() -> None:

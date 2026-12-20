@@ -1,6 +1,8 @@
 import asyncio
 import html
 import logging
+import math
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
@@ -22,6 +24,7 @@ from aiogram.types import (
 from bot.context import get_language, get_lang
 from bot.languages import normalize_language
 from bot.callback_tokens import decode_slug
+from bot.constants import RULE_READ_SECONDS
 from core.plugin_formats import plugin_file_limit
 from core.categories import CATEGORY_KEYS, MAX_CATEGORIES, categories_for, category_fields
 from bot import limits
@@ -41,6 +44,10 @@ from bot.keyboards import (
     language_kb,
     main_menu_kb,
     pending_readonly_kb,
+    rules_detail_kb,
+    rules_gate_item_kb,
+    rules_gate_list_kb,
+    rules_list_kb,
     submit_type_kb,
     user_plugins_kb,
 )
@@ -52,6 +59,7 @@ from bot.services.approval import (
     request_update_limit_message,
 )
 from bot.services.request_context import author_context, forum_request_text_and_file
+from bot.services.rules_store import get_rule, load_rules, rule_text
 from bot.services.submission import (
     PluginData,
     build_submission_payload,
@@ -96,7 +104,7 @@ from core.request_store import (
     update_request_payload,
     update_request_status,
 )
-from core.user_store import get_user_language, is_user_banned, set_user_language
+from core.user_store import get_user, get_user_language, is_user_banned, set_user_language, update_user
 from core.user_store import set_broadcast_enabled, set_paid_broadcast_disable
 
 router = Router(name="user-flow")
@@ -109,6 +117,7 @@ _recent_starts: dict[int, float] = {}
 _COMMENT_MEDIA_GROUP_SETTLE_SECONDS = 0.8
 _comment_media_group_buffers: dict[tuple[int, int, str], dict[str, Any]] = {}
 _WITHDRAWABLE_REQUEST_STATUSES = {"pending", "rework"}
+_RULE_UNLOCK_TASKS: set[asyncio.Task] = set()
 
 
 def _is_broadcast_disable_payment(payload: str | None, currency: str | None, amount: int | None) -> bool:
@@ -460,6 +469,23 @@ async def _route_start_payload_message(message: Message, state: FSMContext, lang
         if sent:
             await remember_menu_owner(message, state, sent)
         return True
+
+    if value == "rules":
+        await state.set_state(UserFlow.idle)
+        sent = await answer(message, t("rules_tab_title", lang), rules_list_kb(lang), "rules")
+        if sent:
+            await remember_menu_owner(message, state, sent)
+        return True
+
+    if value.startswith("rule_"):
+        rule_id = raw_value[5:]
+        rule = get_rule(rule_id)
+        if rule is not None:
+            await state.set_state(UserFlow.idle)
+            sent = await answer(message, rule_text(rule, "body", lang), rules_detail_kb(rule_id, lang), "rules")
+            if sent:
+                await remember_menu_owner(message, state, sent)
+            return True
 
     if value == "profile":
         await state.set_state(UserFlow.idle)
@@ -897,6 +923,7 @@ _WIZARD_STATES = {
     "confirming_update",
     "entering_changelog",
     "choosing_plugin_to_update",
+    "reading_rules",
 }
 
 
@@ -952,7 +979,14 @@ async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
         await ack(cb)
         return
 
-    await state.update_data(category_selection=None, edit_field=None)
+    await state.update_data(
+        category_selection=None,
+        edit_field=None,
+        rules_read_ids=None,
+        rules_current_id=None,
+        rules_opened_at=0.0,
+        rules_timer_token=int(data.get("rules_timer_token") or 0) + 1,
+    )
     draft_id = data.get("draft_request_id")
     if draft_id:
         delete_request(draft_id)
@@ -965,7 +999,7 @@ async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
             await ack(cb, t("submission_cancelled", lang))
         return
 
-    if state_name in _WIZARD_STATES and prefix not in _PENDING_PREFIXES:
+    if state_name == "reading_rules" or (state_name in _WIZARD_STATES and prefix not in _PENDING_PREFIXES):
         await _render_submit_type(cb, state, lang)
     else:
         await _render_home(cb, state, lang)
@@ -992,11 +1026,236 @@ async def _begin_plugin_upload(cb: CallbackQuery, state: FSMContext, lang: str) 
     await answer(cb, t("upload_plugin", lang), cancel_kb(lang), "new")
 
 
+def _valid_read_ids(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    seen = set(raw)
+    return [rule["id"] for rule in load_rules() if rule["id"] in seen]
+
+
+def _rules_checklist_text(read_ids: list[str], lang: str) -> str:
+    read_set = set(read_ids)
+    return "\n".join(
+        f"✅ {rule_text(rule, 'btn', lang)}" if rule["id"] in read_set else f"▫️ {rule_text(rule, 'btn', lang)}"
+        for rule in load_rules()
+    )
+
+
+async def _render_rules_gate_list(target, state: FSMContext, lang: str) -> None:
+    data = await state.get_data()
+    rules = load_rules()
+    read_ids = _valid_read_ids(data.get("rules_read_ids"))
+    checklist = _rules_checklist_text(read_ids, lang)
+    total = len(rules)
+    if len(read_ids) >= total:
+        text = t("rules_gate_done", lang, total=total, checklist=checklist)
+    else:
+        text = t(
+            "rules_gate_intro",
+            lang,
+            read=len(read_ids),
+            total=total,
+            seconds=RULE_READ_SECONDS,
+            checklist=checklist,
+        )
+    await answer(target, text, rules_gate_list_kb(read_ids, lang), None)
+
+
+async def _render_rules_gate_item(
+    cb: CallbackQuery,
+    state: FSMContext,
+    lang: str,
+    rule_id: str,
+    unlocked: bool = False,
+) -> None:
+    data = await state.get_data()
+    rules = load_rules()
+    read_set = set(_valid_read_ids(data.get("rules_read_ids")))
+    rule_ids = [rule["id"] for rule in rules]
+    if rule_id not in rule_ids:
+        await _render_rules_gate_list(cb, state, lang)
+        return
+    rule = rules[rule_ids.index(rule_id)]
+    rule_index = rule_ids.index(rule_id) + 1
+    has_next = any(item_id != rule_id and item_id not in read_set for item_id in rule_ids)
+    header = t("rules_gate_item_header", lang, current=rule_index, total=len(rules))
+    body = rule_text(rule, "body", lang)
+    if unlocked:
+        hint = t("rules_gate_ready_hint", lang)
+    elif has_next:
+        hint = t("rules_gate_wait_hint", lang, seconds=RULE_READ_SECONDS)
+    else:
+        hint = t("rules_gate_wait_hint_last", lang, seconds=RULE_READ_SECONDS)
+    text = f"{header}\n\n{body}\n\n{hint}"
+    await answer(cb, text, rules_gate_item_kb(rule_id, has_next, unlocked, RULE_READ_SECONDS, lang), None)
+
+
+def _schedule_rule_unlock(
+    cb: CallbackQuery,
+    state: FSMContext,
+    lang: str,
+    rule_id: str,
+    token: int,
+    delay: float,
+) -> None:
+    if delay <= 0:
+        return
+
+    async def _unlock() -> None:
+        try:
+            await asyncio.sleep(delay)
+            if await state.get_state() != UserFlow.reading_rules.state:
+                return
+            data = await state.get_data()
+            if data.get("rules_current_id") != rule_id or data.get("rules_timer_token") != token:
+                return
+            await _render_rules_gate_item(cb, state, lang, rule_id, unlocked=True)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            pass
+
+    task = asyncio.create_task(_unlock())
+    _RULE_UNLOCK_TASKS.add(task)
+    task.add_done_callback(_RULE_UNLOCK_TASKS.discard)
+
+
+@router.callback_query(F.data == "submit:rules")
+async def on_submit_rules(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = await get_language(cb, state)
+    await answer(cb, t("rules_tab_title", lang), rules_list_kb(lang), "rules")
+    await ack(cb)
+
+
+@router.callback_query(F.data.startswith("rules:view:"))
+async def on_rules_view(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = await get_language(cb, state)
+    rule_id = (cb.data or "").split(":", 2)[2]
+    rule = get_rule(rule_id)
+    if rule is None:
+        await cb.answer(t("not_found", lang), show_alert=True)
+        return
+    await answer(cb, rule_text(rule, "body", lang), rules_detail_kb(rule_id, lang), "rules")
+    await ack(cb)
+
+
 @router.callback_query(UserFlow.choosing_submission_type, F.data == "submit:plugin")
 async def on_submit_plugin(cb: CallbackQuery, state: FSMContext) -> None:
     if not await _ensure_not_banned(cb, state):
         return
     lang = await get_language(cb, state)
+    if (cb.from_user and get_user(cb.from_user.id).get("rules_read_at")) or not load_rules():
+        await _begin_plugin_upload(cb, state, lang)
+        await ack(cb)
+        return
+    await state.set_state(UserFlow.reading_rules)
+    await state.update_data(rules_read_ids=[], rules_current_id=None, rules_opened_at=0.0, rules_timer_token=0)
+    await _render_rules_gate_list(cb, state, lang)
+    await ack(cb)
+
+
+@router.callback_query(UserFlow.reading_rules, F.data.startswith("rules:read:"))
+async def on_rules_gate_read(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = await get_language(cb, state)
+    rule_id = (cb.data or "").split(":", 2)[2]
+    if get_rule(rule_id) is None:
+        await cb.answer(t("not_found", lang), show_alert=True)
+        return
+    data = await state.get_data()
+    token = int(data.get("rules_timer_token") or 0) + 1
+    await state.update_data(rules_current_id=rule_id, rules_opened_at=time.time(), rules_timer_token=token)
+    await _render_rules_gate_item(cb, state, lang, rule_id, unlocked=(RULE_READ_SECONDS <= 0))
+    _schedule_rule_unlock(cb, state, lang, rule_id, token, RULE_READ_SECONDS)
+    await ack(cb)
+
+
+@router.callback_query(UserFlow.reading_rules, F.data.startswith("rules:next:"))
+async def on_rules_gate_next(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = await get_language(cb, state)
+    rule_id = (cb.data or "").split(":", 2)[2]
+    if get_rule(rule_id) is None:
+        await cb.answer(t("not_found", lang), show_alert=True)
+        return
+    data = await state.get_data()
+    if data.get("rules_current_id") != rule_id:
+        await cb.answer()
+        return
+    elapsed = time.time() - float(data.get("rules_opened_at") or 0.0)
+    if elapsed < RULE_READ_SECONDS:
+        remaining = max(1, math.ceil(RULE_READ_SECONDS - elapsed))
+        await cb.answer(t("rules_wait_seconds", lang, seconds=remaining), show_alert=True)
+        return
+    rules = load_rules()
+    read_ids = _valid_read_ids(data.get("rules_read_ids"))
+    if rule_id not in read_ids:
+        read_ids.append(rule_id)
+    read_ids = _valid_read_ids(read_ids)
+    remaining_ids = [rule["id"] for rule in rules if rule["id"] not in set(read_ids)]
+    token = int(data.get("rules_timer_token") or 0) + 1
+    if remaining_ids:
+        next_id = remaining_ids[0]
+        await state.update_data(
+            rules_read_ids=read_ids,
+            rules_current_id=next_id,
+            rules_opened_at=time.time(),
+            rules_timer_token=token,
+        )
+        await _render_rules_gate_item(cb, state, lang, next_id, unlocked=(RULE_READ_SECONDS <= 0))
+        _schedule_rule_unlock(cb, state, lang, next_id, token, RULE_READ_SECONDS)
+        await ack(cb, t("rules_marked_read", lang, read=len(read_ids), total=len(rules)))
+        return
+    await state.update_data(
+        rules_read_ids=read_ids,
+        rules_current_id=None,
+        rules_opened_at=0.0,
+        rules_timer_token=token,
+    )
+    await _render_rules_gate_list(cb, state, lang)
+    await ack(cb, t("rules_all_read", lang))
+
+
+@router.callback_query(UserFlow.reading_rules, F.data == "rules:list")
+async def on_rules_gate_list(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = await get_language(cb, state)
+    data = await state.get_data()
+    read_ids = _valid_read_ids(data.get("rules_read_ids"))
+    current_id = data.get("rules_current_id")
+    if current_id and get_rule(current_id) is not None and time.time() - float(data.get("rules_opened_at") or 0.0) >= RULE_READ_SECONDS:
+        if current_id not in read_ids:
+            read_ids.append(current_id)
+        read_ids = _valid_read_ids(read_ids)
+    token = int(data.get("rules_timer_token") or 0) + 1
+    await state.update_data(
+        rules_read_ids=read_ids,
+        rules_current_id=None,
+        rules_opened_at=0.0,
+        rules_timer_token=token,
+    )
+    await _render_rules_gate_list(cb, state, lang)
+    await ack(cb)
+
+
+@router.callback_query(UserFlow.reading_rules, F.data == "rules:proceed")
+async def on_rules_gate_proceed(cb: CallbackQuery, state: FSMContext) -> None:
+    if not await _ensure_not_banned(cb, state):
+        return
+    lang = await get_language(cb, state)
+    data = await state.get_data()
+    rules = load_rules()
+    read_ids = _valid_read_ids(data.get("rules_read_ids"))
+    remaining = len(rules) - len(read_ids)
+    if remaining > 0:
+        await cb.answer(t("rules_read_all_first", lang, remaining=remaining), show_alert=True)
+        return
+    token = int(data.get("rules_timer_token") or 0) + 1
+    await state.update_data(
+        rules_read_ids=None,
+        rules_current_id=None,
+        rules_opened_at=0.0,
+        rules_timer_token=token,
+    )
+    if cb.from_user:
+        update_user(cb.from_user.id, rules_read_at=datetime.now(timezone.utc).isoformat())
     await _begin_plugin_upload(cb, state, lang)
     await ack(cb)
 

@@ -74,7 +74,7 @@ def _extract_command_arg(text: Optional[str]) -> str:
 def _extract_inline_arg(query: Optional[str]) -> Optional[str]:
     q = (query or "").strip()
     low = q.lower()
-    for prefix in ("wrapped", "итоги"):
+    for prefix in ("-wrapped", "-итоги"):
         if low == prefix:
             return ""
         if low.startswith(prefix + " "):

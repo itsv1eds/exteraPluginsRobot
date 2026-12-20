@@ -93,6 +93,8 @@ from bot.keyboards import (
     admin_reject_kb,
     admin_reject_templates_kb,
     admin_reject_templates_cfg_kb,
+    admin_rules_item_kb,
+    admin_rules_list_kb,
     admin_confirm_delete_plugin_kb,
     admin_cancel_kb,
     draft_category_kb,
@@ -127,6 +129,16 @@ from bot.services.admin_notifications import (
     set_admin_notification_preference,
 )
 from bot.services.dialogs import register_dialog_message, has_dialog_media, send_dialog_message
+from bot.services.rules_store import (
+    RULE_LANGS,
+    add_rule,
+    delete_rule,
+    get_rule,
+    load_rules,
+    restore_default_rules,
+    rule_text,
+    update_rule_field,
+)
 from bot.services.forum import answer_in_moderation_topic
 from bot.services.moderation import (
     author_reply_kwargs,
@@ -747,7 +759,7 @@ async def _render_scheduled_post_view(target: CallbackQuery | Message, state: FS
 
 
 _PAGINATED_TOKEN_RE = re.compile(
-    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|auditlog|rejapp|audit(?::[a-z]+)?)):\d+$"
+    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|auditlog|rejapp|rules|audit(?::[a-z]+)?)):\d+$"
 )
 
 
@@ -760,6 +772,8 @@ def _nav_family(token: str) -> str:
         return "adm:review_action"
     if token.startswith(("adm:rejtpl_cfg", "adm:rejtpl_cfgpage:")):
         return "adm:rejtpl_cfg"
+    if token.startswith("adm:rules:view:"):
+        return "adm:rules:view"
     match = _PAGINATED_TOKEN_RE.match(token or "")
     return match.group(1) if match else token
 
@@ -787,6 +801,8 @@ _TRANSIENT_ADMIN_STATES = {
     "AdminFlow:scheduling_plugin", "AdminFlow:scheduled_post_edit_time",
     "AdminFlow:entering_sync_version", "AdminFlow:entering_sync_catalog", "AdminFlow:entering_erase_id",
     "AdminFlow:entering_duplicate_query", "AdminFlow:searching_plugin",
+    "AdminFlow:editing_rule_field", "AdminFlow:adding_rule_btn",
+    "AdminFlow:adding_rule_short", "AdminFlow:adding_rule_body",
 }
 
 
@@ -1500,7 +1516,7 @@ def _public_vote_query(entry: dict | None) -> str | None:
 
 _SUPER_ONLY_NAV_PREFIXES = (
     "adm:config", "adm:broadcast", "adm:stats", "adm:modstats", "adm:banned", "adm:blocklist", "adm:backup",
-    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq",
+    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq", "adm:rules",
     "adm:edit_plugins", "adm:link_author", "adm:icons", "adm:pack", "adm:prepublish:",
 )
 
@@ -1607,6 +1623,12 @@ async def _render_nav_token(cb: CallbackQuery, state: FSMContext, token: str) ->
     elif token.startswith("adm:rejtpl_cfg"):
         parts = token.split(":")
         await _render_rejtpl_cfg(cb, state, parts[2] if len(parts) > 2 else "reject")
+    elif token.startswith("adm:rules:view:"):
+        await _render_admin_rules_item(cb, state, token.split(":", 3)[3])
+    elif token.startswith("adm:rules:"):
+        parts = token.split(":")
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        await _render_admin_rules_list(cb, state, page)
     elif token.startswith("adm:banned:"):
         parts = token.split(":")
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -2302,6 +2324,10 @@ async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
         ban_manual_confirm=False,
         edit_lang_prompt=False,
         confirm_delete_plugin=False,
+        admin_rule_edit_id=None,
+        admin_rule_edit_field=None,
+        new_rule_btn=None,
+        new_rule_short=None,
     )
     if (
         current in _TRANSIENT_ADMIN_STATES
@@ -6277,6 +6303,309 @@ async def on_admin_rejtpl_del(cb: CallbackQuery, state: FSMContext) -> None:
         _save_templates(templates, kind)
     await _render_rejtpl_cfg(cb, state, kind)
     await ack(cb)
+
+
+_ADMIN_RULES_PAGE_SIZE = 8
+
+
+def _rule_preview_html(value: str, limit: int) -> str:
+    cleaned = telegram_html(value or "")
+    if not cleaned:
+        return "—"
+    chunks = split_html(cleaned, limit)
+    if not chunks:
+        return "—"
+    if len(chunks) > 1:
+        return f"{chunks[0]}…"
+    return chunks[0]
+
+
+def _extract_rule_html_input(message: Message) -> str:
+    if getattr(message, "entities", None):
+        raw = getattr(message, "html_text", None) or message.text or ""
+    else:
+        raw = message.text or ""
+    return telegram_html(raw).strip()
+
+
+async def _render_admin_rules_list(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    page: int = 0,
+    notice: str = "",
+) -> None:
+    lang = _lang_for(target)
+    rules = load_rules()
+    total = len(rules)
+    total_pages = max(1, math.ceil(total / _ADMIN_RULES_PAGE_SIZE))
+    page = max(0, min(page, total_pages - 1))
+    start = page * _ADMIN_RULES_PAGE_SIZE
+    page_items = rules[start : start + _ADMIN_RULES_PAGE_SIZE]
+    body = _tr(target, "admin_rules_title", count=total) if total else _tr(target, "admin_rules_empty")
+    text = f"{notice}\n\n{body}" if notice else body
+    await state.set_state(AdminFlow.menu)
+    await state.update_data(admin_rules_page=page)
+    await answer(target, text, admin_rules_list_kb(page_items, page, total_pages, lang=lang), "admin")
+
+
+async def _render_admin_rules_item(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    rule_id: str,
+    edit_lang: str | None = None,
+    notice: str = "",
+) -> None:
+    lang = _lang_for(target)
+    rule = get_rule(rule_id)
+    if not rule:
+        if isinstance(target, CallbackQuery):
+            await target.answer(_tr(target, "admin_rules_not_found"), show_alert=True)
+        else:
+            await _render_admin_rules_list(target, state, 0, notice=_tr(target, "admin_rules_not_found"))
+        return
+    data = await state.get_data()
+    resolved_lang = edit_lang or data.get("admin_rules_edit_lang") or lang
+    if resolved_lang not in RULE_LANGS:
+        resolved_lang = lang if lang in RULE_LANGS else "ru"
+    await state.update_data(admin_rules_edit_lang=resolved_lang)
+    short_raw = rule_text(rule, "short", resolved_lang)
+    body_raw = rule_text(rule, "body", resolved_lang)
+    btn_text = plain_html(rule_text(rule, "btn", resolved_lang) or "—")
+    id_text = plain_html(rule.get("id") or "")
+    short_limit = 800
+    body_limit = 2200
+
+    def _format(s_lim: int, b_lim: int) -> str:
+        item_text = t(
+            "admin_rules_item_view",
+            lang,
+            id=id_text,
+            lang=resolved_lang.upper(),
+            btn=btn_text,
+            short=_rule_preview_html(short_raw, s_lim),
+            body=_rule_preview_html(body_raw, b_lim),
+        )
+        return f"{notice}\n\n{item_text}" if notice else item_text
+
+    text = _format(short_limit, body_limit)
+    if len(text) > 3800:
+        excess = len(text) - 3800
+        body_limit = max(200, body_limit - excess - 60)
+        text = _format(short_limit, body_limit)
+        if len(text) > 3800:
+            short_limit = max(120, short_limit - (len(text) - 3800) - 60)
+            text = _format(short_limit, body_limit)
+    await state.set_state(AdminFlow.menu)
+    await answer(target, text, admin_rules_item_kb(rule_id, lang=lang, edit_lang=resolved_lang), "admin")
+
+
+@router.callback_query(F.data.regexp(r"^adm:rules:\d+$"))
+async def on_admin_rules(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    page = int((cb.data or "adm:rules:0").split(":")[2])
+    await _nav_push(state, f"adm:rules:{page}")
+    await _render_admin_rules_list(cb, state, page)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^adm:rules:view:[a-z0-9_]+$"))
+async def on_admin_rules_view(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    rule_id = (cb.data or "").split(":", 3)[3]
+    if not get_rule(rule_id):
+        await cb.answer(_tr(cb, "admin_rules_not_found"), show_alert=True)
+        return
+    await _nav_push(state, f"adm:rules:view:{rule_id}")
+    await _render_admin_rules_item(cb, state, rule_id)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^adm:rules:lang:[a-z0-9_]+:(?:ru|en|ua|zh)$"))
+async def on_admin_rules_lang(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    parts = (cb.data or "").split(":")
+    rule_id = parts[3]
+    next_lang = parts[4]
+    if not get_rule(rule_id):
+        await cb.answer(_tr(cb, "admin_rules_not_found"), show_alert=True)
+        return
+    await state.update_data(admin_rules_edit_lang=next_lang)
+    await _render_admin_rules_item(cb, state, rule_id, edit_lang=next_lang)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^adm:rules:edit:(btn|short|body):[a-z0-9_]+$"))
+async def on_admin_rules_edit(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    parts = (cb.data or "").split(":")
+    field = parts[3]
+    rule_id = parts[4]
+    if not get_rule(rule_id):
+        await cb.answer(_tr(cb, "admin_rules_not_found"), show_alert=True)
+        return
+    lang = _lang_for(cb)
+    data = await state.get_data()
+    edit_lang = data.get("admin_rules_edit_lang") or lang
+    if edit_lang not in RULE_LANGS:
+        edit_lang = lang if lang in RULE_LANGS else "ru"
+    await state.update_data(
+        admin_rule_edit_id=rule_id,
+        admin_rule_edit_field=field,
+        admin_rules_edit_lang=edit_lang,
+    )
+    await state.set_state(AdminFlow.editing_rule_field)
+    await answer(cb, _tr(cb, f"admin_rules_prompt_{field}", lang=edit_lang.upper()), admin_cancel_kb(lang), "admin")
+    await ack(cb)
+
+
+@router.message(AdminFlow.editing_rule_field)
+async def on_admin_rules_edit_input(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    lang = _lang_for(message)
+    raw_plain = (message.text or "").strip()
+    if not raw_plain:
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    data = await state.get_data()
+    rule_id = str(data.get("admin_rule_edit_id") or "")
+    field = str(data.get("admin_rule_edit_field") or "")
+    edit_lang = str(data.get("admin_rules_edit_lang") or lang)
+    if edit_lang not in RULE_LANGS:
+        edit_lang = lang if lang in RULE_LANGS else "ru"
+    if field == "btn":
+        value = " ".join(raw_plain.split())[:64].strip()
+    else:
+        value = _extract_rule_html_input(message)
+    if not value:
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    updated = update_rule_field(rule_id, edit_lang, field, value)
+    await state.update_data(admin_rule_edit_id=None, admin_rule_edit_field=None)
+    await state.set_state(AdminFlow.menu)
+    if not updated:
+        await _render_admin_rules_list(message, state, 0, notice=_tr(message, "admin_rules_not_found"))
+        return
+    await _render_admin_rules_item(message, state, rule_id, edit_lang=edit_lang, notice=_tr(message, "admin_rules_saved"))
+
+
+@router.callback_query(F.data == "adm:rules:add")
+async def on_admin_rules_add(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    lang = _lang_for(cb)
+    await state.update_data(new_rule_btn=None, new_rule_short=None)
+    await state.set_state(AdminFlow.adding_rule_btn)
+    await answer(cb, _tr(cb, "admin_rules_add_prompt_btn"), admin_cancel_kb(lang), "admin")
+    await ack(cb)
+
+
+@router.message(AdminFlow.adding_rule_btn)
+async def on_admin_rules_add_btn(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    raw_plain = " ".join((message.text or "").split())[:64].strip()
+    if not raw_plain:
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    lang = _lang_for(message)
+    await state.update_data(new_rule_btn=raw_plain)
+    await state.set_state(AdminFlow.adding_rule_short)
+    await answer(message, _tr(message, "admin_rules_add_prompt_short"), admin_cancel_kb(lang), "admin")
+
+
+@router.message(AdminFlow.adding_rule_short)
+async def on_admin_rules_add_short(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    if not (message.text or "").strip():
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    value = _extract_rule_html_input(message)
+    if not value:
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    lang = _lang_for(message)
+    await state.update_data(new_rule_short=value)
+    await state.set_state(AdminFlow.adding_rule_body)
+    await answer(message, _tr(message, "admin_rules_add_prompt_body"), admin_cancel_kb(lang), "admin")
+
+
+@router.message(AdminFlow.adding_rule_body)
+async def on_admin_rules_add_body(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    if not (message.text or "").strip():
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    body_val = _extract_rule_html_input(message)
+    if not body_val:
+        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        return
+    lang = _lang_for(message)
+    data = await state.get_data()
+    btn_val = str(data.get("new_rule_btn") or "").strip()
+    short_val = str(data.get("new_rule_short") or "").strip()
+    if not btn_val or not short_val:
+        await state.update_data(new_rule_btn=None, new_rule_short=None)
+        await state.set_state(AdminFlow.adding_rule_btn)
+        await answer(message, _tr(message, "admin_rules_add_prompt_btn"), admin_cancel_kb(lang), "admin")
+        return
+    target_lang = lang if lang in RULE_LANGS else "ru"
+    created = add_rule(btn_val, short_val, body_val, lang=target_lang)
+    await state.update_data(
+        new_rule_btn=None,
+        new_rule_short=None,
+        admin_rules_edit_lang=target_lang,
+    )
+    await state.set_state(AdminFlow.menu)
+    await _nav_push(state, f"adm:rules:view:{created['id']}")
+    await _render_admin_rules_item(
+        message,
+        state,
+        created["id"],
+        edit_lang=target_lang,
+        notice=_tr(message, "admin_rules_added"),
+    )
+
+
+@router.callback_query(F.data.regexp(r"^adm:rules:del:[a-z0-9_]+$"))
+async def on_admin_rules_del(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    rule_id = (cb.data or "").split(":", 3)[3]
+    deleted = delete_rule(rule_id)
+    data = await state.get_data()
+    stack = list(data.get(_NAV_STACK_KEY) or []) if isinstance(data.get(_NAV_STACK_KEY), list) else []
+    while stack and str(stack[-1]).startswith("adm:rules:view:"):
+        stack.pop()
+    if stack:
+        await state.update_data(**{_NAV_STACK_KEY: stack})
+    if deleted:
+        await ack(cb, _tr(cb, "admin_rules_deleted"))
+    else:
+        await ack(cb, _tr(cb, "admin_rules_not_found"))
+    await _render_admin_rules_list(cb, state, page=0)
+
+
+@router.callback_query(F.data == "adm:rules:restore")
+async def on_admin_rules_restore(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    restore_default_rules()
+    await ack(cb, _tr(cb, "admin_rules_restored"))
+    await _render_admin_rules_list(cb, state, page=0)
 
 
 async def _template_request(cb: CallbackQuery, request_token: str | None = None) -> dict | None:

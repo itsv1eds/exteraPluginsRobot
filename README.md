@@ -15,7 +15,7 @@ Live bot: [@exteraPluginsRobot](https://t.me/exteraPluginsRobot)
 
 ### Submissions
 - **Upload and parse** `.plugin` (up to 8 MB) and Elyx `.elyx` / `.eaf` archives (up to 100 MB), including `.elyx.zip` / `.eaf.zip`. Updates can migrate from Python to Elyx with the same plugin id. Iconpacks remain in the catalog only.
-- **Rules quiz** before submitting: 3 random questions out of 20, four options each.
+- **Mandatory rules reading**: before submitting a new plugin for the first time, authors read the publishing rules (7 sections, 30 seconds each).
 - **Validation**: all fields required, minimum client version `12.1.1` (configurable), duplicate and blocklist checks.
 - **Updates and removal requests** for already published items, with a mandatory reason.
 - **Profile**: your published plugins plus everything currently under review.
@@ -71,8 +71,8 @@ Requires **Python 3.12**.
 
 Interface texts are stored separately in `bot/locales/{ru,en,ua,zh}.json`.
 Inline search accepts a language suffix: `@exteraPluginsRobot plugin en` (`ru`, `en`, `ua`, `zh`).
-Moderation reason translations and quiz seeds are in the `reasons/` and `quiz/`
-subdirectories. Include the entire `bot/locales/` directory when deploying.
+Moderation reason translations are in the `reasons/` subdirectory and publishing rules
+translations are in `rules/`. Include the entire `bot/locales/` directory when deploying.
 Template reasons are shown in the recipient's selected language; custom text is
 preserved as written.
 

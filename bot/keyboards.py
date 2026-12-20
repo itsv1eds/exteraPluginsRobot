@@ -1,5 +1,5 @@
 import logging
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from core.categories import categories_for
@@ -9,6 +9,7 @@ from bot.icons import CATEGORY_ICONS, ICONS
 from bot.texts import t
 from bot.languages import LANGUAGE_FLAGS, LANGUAGE_NAMES, SUPPORTED_LANGUAGES, category_label
 from bot.services.reason_templates import reason_template_id, template_page, templates_allowed
+from bot.services.rules_store import RULE_LANGS, load_rules, rule_text
 from core.request_store import get_request_by_callback_token, request_callback_token, request_deeplink_token
 from core.user_store import moderation_preferences
 
@@ -146,9 +147,75 @@ def submit_type_kb(lang: str, include_update: bool = False) -> InlineKeyboardMar
         second_row.append(_btn(t("btn_update", lang), callback_data="submit:update", icon="updates"))
     second_row.append(_btn(idea, url="https://t.me/exteraForum", icon="support"))
     rows.append(second_row)
+    rows.append([_btn(t("btn_rules", lang), callback_data="submit:rules", icon="file")])
 
     rows.append([_back(lang, "home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rules_list_kb(lang: str) -> InlineKeyboardMarkup:
+    rows = [
+        [_btn(rule_text(rule, "btn", lang), callback_data=f"rules:view:{rule['id']}", icon=rule.get("icon") or "file")]
+        for rule in load_rules()
+    ]
+    rows.append([_back(lang, "submit")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rules_detail_kb(rule_id: str, lang: str) -> InlineKeyboardMarkup:
+    rules = load_rules()
+    rule_ids = [rule["id"] for rule in rules]
+    rows: list[list[InlineKeyboardButton]] = []
+    if rule_id in rule_ids:
+        idx = rule_ids.index(rule_id)
+        nav: list[InlineKeyboardButton] = []
+        if idx > 0:
+            nav.append(_btn(t("rules_btn_prev", lang), callback_data=f"rules:view:{rule_ids[idx - 1]}", icon="back"))
+        if idx < len(rule_ids) - 1:
+            nav.append(_btn(t("rules_btn_next_view", lang), callback_data=f"rules:view:{rule_ids[idx + 1]}", icon="forward"))
+        if nav:
+            rows.append(nav)
+    rows.append([_back(lang, "submit:rules")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rules_gate_list_kb(read_ids: Iterable[str], lang: str) -> InlineKeyboardMarkup:
+    read_set = set(read_ids)
+    rules = load_rules()
+    rows = [
+        [_btn(rule_text(rule, "btn", lang), callback_data=f"rules:read:{rule['id']}", icon=rule.get("icon") or "file")]
+        for rule in rules
+        if rule["id"] not in read_set
+    ]
+    if len(read_set) >= len(rules):
+        rows.append([_btn(t("rules_btn_proceed_ready", lang), callback_data="rules:proceed", icon="yes", style="success")])
+    else:
+        rows.append([_btn(t("rules_btn_proceed_locked", lang, read=len(read_set), total=len(rules)), callback_data="rules:proceed", icon="lock")])
+    rows.append([_back(lang, "submit")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rules_gate_item_kb(rule_id: str, has_next: bool, unlocked: bool, seconds: int, lang: str) -> InlineKeyboardMarkup:
+    if has_next:
+        if unlocked:
+            primary = _btn(t("rules_btn_next_ready", lang), callback_data=f"rules:next:{rule_id}", icon="forward", style="success")
+        else:
+            primary = _btn(t("rules_btn_next_locked", lang, seconds=seconds), callback_data=f"rules:next:{rule_id}", icon="clock")
+    else:
+        if unlocked:
+            primary = _btn(t("rules_btn_finish_ready", lang), callback_data=f"rules:next:{rule_id}", icon="yes", style="success")
+        else:
+            primary = _btn(t("rules_btn_finish_locked", lang, seconds=seconds), callback_data=f"rules:next:{rule_id}", icon="clock")
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [primary],
+        [_btn(t("rules_btn_back_to_list", lang), callback_data="rules:list", icon="back")],
+    ])
+
+
+def inline_rule_kb(bot_username: str, rule_id: str, lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        _btn(t("btn_read_more", lang), url=f"https://t.me/{bot_username}?start=rule_{rule_id}", icon="open"),
+    ]])
 
 
 def cancel_confirm_kb(prefix: str, lang: str) -> InlineKeyboardMarkup:
@@ -860,6 +927,7 @@ def admin_config_channels_kb(lang: str = "ru") -> InlineKeyboardMarkup:
 def admin_config_moderation_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn(t("admin_cfg_reject_templates", lang), callback_data="adm:rejtpl_cfg:reject", icon="file")],
+        [_btn(t("admin_btn_rules", lang), callback_data="adm:rules:0", icon="file")],
         [
             _btn(t("admin_cfg_moderation_forum_chat_id", lang), callback_data="adm:config:moderation.forum_chat_id", icon="requests"),
             _btn(t("admin_cfg_moderation_forum_topic_id", lang), callback_data="adm:config:moderation.forum_topic_id", icon="file"),
@@ -1312,6 +1380,37 @@ def admin_reject_templates_cfg_kb(templates: List[str], kind: str = "reject", la
                           icon=("yes" if other.endswith("approve") else "no"))])
     rows.append([_back(lang, "adm:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_rules_list_kb(items: list[dict], page: int, total_pages: int, lang: str = "ru") -> InlineKeyboardMarkup:
+    rows = [
+        [_btn(rule_text(rule, "btn", lang) or str(rule.get("id") or ""), callback_data=f"adm:rules:view:{rule['id']}", icon="file")]
+        for rule in items
+    ]
+    _add_pager(rows, page, total_pages, "adm:rules")
+    rows.append([
+        _btn(t("admin_rules_add_btn", lang), callback_data="adm:rules:add", icon="add", style="success"),
+        _btn(t("admin_rules_restore_btn", lang), callback_data="adm:rules:restore", icon="updates"),
+    ])
+    rows.append([_back(lang, "adm:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_rules_item_kb(rule_id: str, lang: str = "ru", edit_lang: str = "ru") -> InlineKeyboardMarkup:
+    idx = RULE_LANGS.index(edit_lang) if edit_lang in RULE_LANGS else 0
+    next_lang = RULE_LANGS[(idx + 1) % len(RULE_LANGS)]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn(t("admin_rules_lang_btn", lang, lang=edit_lang.upper()), callback_data=f"adm:rules:lang:{rule_id}:{next_lang}", icon="library")],
+        [
+            _btn(t("admin_rules_edit_btn", lang), callback_data=f"adm:rules:edit:btn:{rule_id}", icon="edit"),
+            _btn(t("admin_rules_edit_short", lang), callback_data=f"adm:rules:edit:short:{rule_id}", icon="edit"),
+        ],
+        [
+            _btn(t("admin_rules_edit_body", lang), callback_data=f"adm:rules:edit:body:{rule_id}", icon="edit"),
+            _btn(t("admin_rules_delete_btn", lang), callback_data=f"adm:rules:del:{rule_id}", icon="delete", style="danger"),
+        ],
+        [_back(lang, "adm:cancel")],
+    ])
 
 
 def admin_confirm_delete_plugin_kb(slug: str, lang: str = "ru") -> InlineKeyboardMarkup:

@@ -37,6 +37,7 @@ class UserFlow(StatesGroup):
     entering_moderation_contact = State()
     entering_request_appeal = State()
     entering_update_note = State()
+    reading_rules = State()
 
     choosing_plugin_to_update = State()
     uploading_update_file = State()
@@ -79,3 +80,7 @@ class AdminFlow(StatesGroup):
     entering_sync_catalog = State()
     entering_erase_id = State()
     entering_duplicate_query = State()
+    editing_rule_field = State()
+    adding_rule_btn = State()
+    adding_rule_short = State()
+    adding_rule_body = State()

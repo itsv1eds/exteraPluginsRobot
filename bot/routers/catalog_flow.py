@@ -44,6 +44,7 @@ from bot.keyboards import (
     plugin_detail_kb,
     profile_kb,
     broadcast_kb,
+    inline_rule_kb,
     search_kb,
     moderation_inline_vote_url_kb,
 )
@@ -75,6 +76,7 @@ from core.request_store import get_request_by_id, get_request_by_plugin_id, get_
 from bot.services.moderation import VOTABLE_REQUEST_STATUSES, forum_text_with_votes, public_vote_counts, vote_card_caption
 from bot.services.inline import answer_inline, parse_inline_language
 from bot.services.publish import plugin_deeplink_token
+from bot.services.rules_store import load_rules, rule_text
 
 router = Router(name="catalog-flow")
 BROADCAST_DISABLE_PAYLOAD = "simple_payment:broadcast_disable"
@@ -82,6 +84,7 @@ BROADCAST_DISABLE_CURRENCY = "XTR"
 BROADCAST_DISABLE_PRICE = 50
 _INLINE_PAGE = 20
 _INLINE_SEARCH_LIMIT = 200
+_INLINE_RULE_RE = re.compile(r"^-(?:правило|правила|rules?)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 router.callback_query.middleware(MenuOwnerMiddleware())
 logger = logging.getLogger(__name__)
 
@@ -1261,26 +1264,46 @@ async def on_my_items(cb: CallbackQuery, state: FSMContext) -> None:
 async def on_inline(query: InlineQuery) -> None:
     text, lang = parse_inline_language(query.query, get_lang(query.from_user.id if query.from_user else None))
 
-    lowered = text.lower()
-    if lowered in {"donate", "inform"}:
-        url = "https://t.me/exteraPluginsSup/302" if lowered == "donate" else "https://t.me/exteraPluginsSup/372"
-        message_text = t(
-            "catalog_inline_quick_donate" if lowered == "donate" else "catalog_inline_quick_inform",
-            lang,
-            url=url,
-        )
-        description = strip_html(message_text)
-        result = InlineQueryResultArticle(
-            id=f"quick:{lowered}:{lang}",
-            title=lowered,
-            description=description[:100],
-            input_message_content=InputTextMessageContent(
-                message_text=message_text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=False,
-            ),
-        )
-        await answer_inline(query, [result], cache_time=60, is_personal=True)
+    rule_match = _INLINE_RULE_RE.match(text)
+    if rule_match:
+        sub_query = (rule_match.group(1) or "").strip().lower()
+        try:
+            bot_username = str((await query.bot.me()).username or BOT_USERNAME)
+        except Exception:
+            bot_username = BOT_USERNAME
+        rule_results = []
+        for rule in load_rules():
+            rule_id = str(rule.get("id") or "")
+            if not rule_id:
+                continue
+            title = rule_text(rule, "btn", lang)
+            short_html = rule_text(rule, "short", lang) or rule_text(rule, "body", lang) or title
+            short_plain = strip_html(short_html)
+            body_plain = strip_html(rule_text(rule, "body", lang))
+            if sub_query and (
+                sub_query not in title.lower()
+                and sub_query not in short_plain.lower()
+                and sub_query not in body_plain.lower()
+                and sub_query not in rule_id.lower()
+            ):
+                continue
+            lines = [line.strip() for line in short_plain.splitlines() if line.strip()]
+            desc_source = " ".join(lines[1:]) if len(lines) > 1 else short_plain
+            description = desc_source[:100]
+            rule_results.append(
+                InlineQueryResultArticle(
+                    id=f"rule:{rule_id}:{lang}",
+                    title=title,
+                    description=description,
+                    input_message_content=InputTextMessageContent(
+                        message_text=short_html,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    ),
+                    reply_markup=inline_rule_kb(bot_username, rule_id, lang),
+                )
+            )
+        await answer_inline(query, rule_results, cache_time=60, is_personal=True)
         return
 
     results = []

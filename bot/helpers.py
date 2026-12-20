@@ -71,13 +71,21 @@ def get_uploads_dir() -> Path:
             path = base_dir / path
     else:
         path = base_dir / "uploads"
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        path = DATA_DIR / "uploads"
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def get_uploads_subdir(name: str) -> Path:
     path = get_uploads_dir() / name
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        path = DATA_DIR / "uploads" / name
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 

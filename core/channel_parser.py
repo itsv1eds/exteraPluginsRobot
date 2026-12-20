@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from core.categories import categories_for
@@ -124,7 +124,7 @@ class ParsedPost:
                 "description": self.en.get("description"),
                 "usage": self.en.get("usage"),
                 "min_version": self.en.get("min_version"),
-                "settings_label": "Да" if self.has_settings() else "Нет",
+                "settings_label": "Yes" if self.has_settings() else "No",
                 "checked_on": self.en.get("checked_on"),
             },
             "settings": {"has_ui": self.has_settings()},
@@ -138,7 +138,7 @@ class ParsedPost:
             "raw_blocks": {"ru": self.ru, "en": self.en},
             "raw_html": self.raw_html,
             "hashtags": self.hashtags,
-            "parsed_at": datetime.utcnow().isoformat(),
+            "parsed_at": datetime.now(timezone.utc).isoformat(),
         }
 
 

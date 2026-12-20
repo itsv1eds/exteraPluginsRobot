@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _IDLE_STATES = {None, "UserFlow:idle"}
 _KEEP_SECONDS = 3 * 24 * 3600
 _FLUSH_SECONDS = 2.0
+_PRUNE_SECONDS = 3600.0
 
 
 def _encode_key(key: StorageKey) -> str:
@@ -36,33 +37,46 @@ class PersistentStorage(MemoryStorage):
         self._dirty: set[StorageKey] = set()
         self._task: asyncio.Task | None = None
         self._unsaved_logged: set[StorageKey] = set()
+        self._updated_at: dict[StorageKey, float] = {}
+        self._db_ready = False
+        self._last_prune = time.monotonic()
         self._load()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _init_db(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=15)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE IF NOT EXISTS fsm (key TEXT PRIMARY KEY, state TEXT, data TEXT NOT NULL, updated_at REAL NOT NULL)")
+        self._db_ready = True
         return conn
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self._db_ready:
+            return self._init_db()
+        return sqlite3.connect(self.path, timeout=15)
 
     def _load(self) -> None:
         try:
             with closing(self._connect()) as conn, conn:
                 conn.execute("DELETE FROM fsm WHERE updated_at < ?", (time.time() - _KEEP_SECONDS,))
-                rows = conn.execute("SELECT key, state, data FROM fsm").fetchall()
+                rows = conn.execute("SELECT key, state, data, updated_at FROM fsm").fetchall()
         except sqlite3.DatabaseError:
+            self._db_ready = False
             logger.exception("event=fsm.load_failed path=%s", self.path)
             return
-        for raw_key, state, data in rows:
+        for raw_key, state, data, updated_at in rows:
             try:
-                record = self.storage[_decode_key(raw_key)]
+                key = _decode_key(raw_key)
+                record = self.storage[key]
                 record.state, record.data = state, json.loads(data)
+                self._updated_at[key] = float(updated_at)
             except (ValueError, TypeError):
                 logger.warning("event=fsm.row_skipped key=%s", raw_key)
         logger.info("event=fsm.loaded dialogs=%s", len(rows))
 
     def _touch(self, key: StorageKey) -> None:
         self._dirty.add(key)
+        self._updated_at[key] = time.time()
         if self._task is None or self._task.done():
             try:
                 self._task = asyncio.get_running_loop().create_task(self._flush_later())
@@ -73,43 +87,91 @@ class PersistentStorage(MemoryStorage):
         await asyncio.sleep(_FLUSH_SECONDS)
         await self.flush()
 
-    def _snapshot(self) -> tuple[list[tuple], list[tuple]]:
+    def _snapshot(self) -> tuple[set[StorageKey], list[tuple], list[tuple]]:
         keys, self._dirty = self._dirty, set()
         saved, removed = [], []
         now = time.time()
         for key in keys:
             record = self.storage.get(key)
-            if record is None or record.state in _IDLE_STATES:
+            if record is None or (record.state in _IDLE_STATES and not record.data):
                 removed.append((_encode_key(key),))
+                if record is None or record.state is None:
+                    self.storage.pop(key, None)
+                    self._updated_at.pop(key, None)
+                self._unsaved_logged.discard(key)
                 continue
+            persisted_state = None if record.state in _IDLE_STATES else record.state
             try:
-                saved.append((_encode_key(key), record.state, json.dumps(record.data, ensure_ascii=False), now))
+                saved.append((
+                    _encode_key(key),
+                    persisted_state,
+                    json.dumps(record.data, ensure_ascii=False),
+                    self._updated_at.get(key, now),
+                ))
                 self._unsaved_logged.discard(key)
             except (TypeError, ValueError) as exc:
                 removed.append((_encode_key(key),))
                 if key not in self._unsaved_logged:
                     self._unsaved_logged.add(key)
                     logger.warning("event=fsm.not_serializable state=%s error=%s", record.state, exc)
-        return saved, removed
+        return keys, saved, removed
 
-    def _write(self, saved: list[tuple], removed: list[tuple]) -> None:
+    def _prune_ram(self, cutoff: float) -> None:
+        stale = [
+            key
+            for key, record in self.storage.items()
+            if key not in self._dirty
+            and (
+                (record.state is None and not record.data)
+                or self._updated_at.get(key, cutoff) < cutoff
+            )
+        ]
+        for key in stale:
+            self.storage.pop(key, None)
+            self._updated_at.pop(key, None)
+            self._unsaved_logged.discard(key)
+
+    def _write(self, saved: list[tuple], removed: list[tuple], prune_before: float | None = None) -> None:
         with closing(self._connect()) as conn, conn:
-            conn.executemany("DELETE FROM fsm WHERE key = ?", removed)
-            conn.executemany("INSERT OR REPLACE INTO fsm (key, state, data, updated_at) VALUES (?, ?, ?, ?)", saved)
+            if removed:
+                conn.executemany("DELETE FROM fsm WHERE key = ?", removed)
+            if saved:
+                conn.executemany("INSERT OR REPLACE INTO fsm (key, state, data, updated_at) VALUES (?, ?, ?, ?)", saved)
+            if prune_before is not None:
+                conn.execute("DELETE FROM fsm WHERE updated_at < ?", (prune_before,))
 
     async def flush(self) -> None:
-        if not self._dirty:
+        now_mono = time.monotonic()
+        should_prune = (now_mono - self._last_prune) >= _PRUNE_SECONDS
+        if not self._dirty and not should_prune:
             return
-        saved, removed = self._snapshot()
+        keys, saved, removed = self._snapshot()
+        prune_before = (time.time() - _KEEP_SECONDS) if should_prune else None
+        if not saved and not removed and prune_before is None:
+            return
         try:
-            await asyncio.to_thread(self._write, saved, removed)
+            await asyncio.to_thread(self._write, saved, removed, prune_before)
         except sqlite3.DatabaseError:
+            self._db_ready = False
+            self._dirty.update(keys)
             logger.exception("event=fsm.flush_failed")
+            return
+        if prune_before is not None:
+            self._last_prune = now_mono
+            self._prune_ram(prune_before)
 
     async def close(self) -> None:
         if self._task and not self._task.done():
             self._task.cancel()
         await self.flush()
+
+    async def get_state(self, key: StorageKey) -> str | None:
+        record = self.storage.get(key)
+        return record.state if record is not None else None
+
+    async def get_data(self, key: StorageKey) -> dict[str, Any]:
+        record = self.storage.get(key)
+        return record.data.copy() if record is not None else {}
 
     async def set_state(self, key: StorageKey, state: StateType = None) -> None:
         await super().set_state(key, state)

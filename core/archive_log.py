@@ -2,20 +2,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import re
 import sqlite3
+import time
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from core.storage_layout import DATA_DIR
 
 
 ARCHIVE_PATH = DATA_DIR / "archive.sqlite3"
 _schema_lock = Lock()
+_writer_lock = Lock()
+_write_queue = queue.SimpleQueue()
+_writer_thread = None
 _ready_path = None
+_BATCH_SIZE = 200
+_BATCH_WAIT = 0.15
+_FLUSH = object()
+_STOP = object()
 _token = re.compile(r"(?<![\w-])\d{7,12}:[A-Za-z0-9_-]{30,60}(?![\w-])")
 _secret_fields = {"bot_token", "api_hash", "api_id", "session_string", "string_session", "password", "secret_token"}
 
@@ -34,16 +43,16 @@ def _json(value):
     return json.dumps(_safe(value), ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
 
 
-@contextmanager
-def connection():
+def _ensure_schema(path: Path):
     global _ready_path
-    path = ARCHIVE_PATH
     with _schema_lock:
         if _ready_path != path or not path.is_file():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch(mode=0o600, exist_ok=True)
             with closing(sqlite3.connect(path, timeout=15)) as conn:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
                 conn.executescript("""
                     CREATE TABLE IF NOT EXISTS events (
                         id INTEGER PRIMARY KEY, event_key TEXT UNIQUE,
@@ -85,20 +94,152 @@ def connection():
                 if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(media)")}:
                     conn.execute("ALTER TABLE media ADD COLUMN source TEXT")
             _ready_path = path
-    with closing(sqlite3.connect(path, timeout=15)) as conn, conn:
-        yield conn
+
+
+@contextmanager
+def connection():
+    path = ARCHIVE_PATH
+    _ensure_schema(path)
+    with closing(sqlite3.connect(path, timeout=15)) as conn:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        with conn:
+            yield conn
+
+
+def _prepare_row(kind, payload, key, now):
+    value = _json(payload)
+    if key is True:
+        key = f"{kind}:{hashlib.sha256(value.encode()).hexdigest()}"
+    return (key, kind, now, value)
+
+
+def _writer_loop():
+    conn = None
+    conn_path = None
+    try:
+        while True:
+            item = _write_queue.get()
+            batch = []
+            flushes = []
+            stopping = False
+            if item[0] is _STOP:
+                stopping = True
+            elif item[0] is _FLUSH:
+                flushes.append(item[1])
+            else:
+                batch.append(item)
+                deadline = time.monotonic() + _BATCH_WAIT
+                while len(batch) < _BATCH_SIZE:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        nxt = _write_queue.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if nxt[0] is _STOP:
+                        stopping = True
+                        break
+                    if nxt[0] is _FLUSH:
+                        flushes.append(nxt[1])
+                        break
+                    batch.append(nxt)
+            if flushes or stopping:
+                while True:
+                    try:
+                        nxt = _write_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt[0] is _STOP:
+                        stopping = True
+                    elif nxt[0] is _FLUSH:
+                        flushes.append(nxt[1])
+                    else:
+                        batch.append(nxt)
+            if batch:
+                idx = 0
+                while idx < len(batch):
+                    target_path = batch[idx][0]
+                    chunk = []
+                    while idx < len(batch) and batch[idx][0] == target_path and len(chunk) < _BATCH_SIZE:
+                        _, kind, payload, key, now = batch[idx]
+                        chunk.append(_prepare_row(kind, payload, key, now))
+                        idx += 1
+                    try:
+                        if conn is None or conn_path != target_path or not target_path.is_file():
+                            if conn is not None:
+                                conn.close()
+                                conn = None
+                                conn_path = None
+                            _ensure_schema(target_path)
+                            conn = sqlite3.connect(target_path, timeout=15)
+                            conn.execute("PRAGMA journal_mode=WAL")
+                            conn.execute("PRAGMA synchronous=NORMAL")
+                            conn_path = target_path
+                        with conn:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO events (event_key, kind, recorded_at, payload) VALUES (?,?,?,?)",
+                                chunk,
+                            )
+                    except Exception:
+                        if conn is not None:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                            conn_path = None
+            if flushes and conn is not None and conn_path != ARCHIVE_PATH:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                conn_path = None
+            for event in flushes:
+                event.set()
+            if stopping:
+                break
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _ensure_writer():
+    global _writer_thread
+    if _writer_thread is not None and _writer_thread.is_alive():
+        return
+    with _writer_lock:
+        if _writer_thread is None or not _writer_thread.is_alive():
+            _writer_thread = Thread(target=_writer_loop, name="archive-log-writer", daemon=True)
+            _writer_thread.start()
+
+
+def enqueue_event(kind, payload, key=None):
+    _ensure_writer()
+    _write_queue.put((ARCHIVE_PATH, kind, payload, key, datetime.now(timezone.utc).isoformat()))
+
+
+def flush_queue(timeout=5.0):
+    thread = _writer_thread
+    if thread is None or not thread.is_alive():
+        if _write_queue.empty():
+            return
+        _ensure_writer()
+    done = Event()
+    _write_queue.put((_FLUSH, done))
+    done.wait(timeout)
 
 
 def record_events(events):
+    flush_queue()
     now = datetime.now(timezone.utc).isoformat()
     source = iter(events)
     while batch := list(islice(source, 200)):
-        rows = []
-        for kind, payload, key in batch:
-            value = _json(payload)
-            if key is True:
-                key = f"{kind}:{hashlib.sha256(value.encode()).hexdigest()}"
-            rows.append((key, kind, now, value))
+        rows = [_prepare_row(kind, payload, key, now) for kind, payload, key in batch]
         with connection() as conn:
             conn.executemany("INSERT OR IGNORE INTO events (event_key, kind, recorded_at, payload) VALUES (?,?,?,?)", rows)
 
@@ -219,30 +360,121 @@ def advance(channel_id, stream, value):
 
 
 def next_events(after, limit=3000):
+    flush_queue()
     with connection() as conn:
         return conn.execute("SELECT id, kind, recorded_at, payload FROM events WHERE id>? ORDER BY id LIMIT ?", (after, limit)).fetchall()
 
 
-def prune_events(upto):
-    with connection() as conn:
-        return conn.execute("UPDATE events SET payload='' WHERE id<=? AND payload<>''", (upto,)).rowcount
+def prune_events(upto, batch_size=5000):
+    flush_queue()
+    total = 0
+    cursor = 0
+    while True:
+        with connection() as conn:
+            ids = [row[0] for row in conn.execute(
+                "SELECT id FROM events WHERE id>? AND id<=? AND payload<>'' ORDER BY id LIMIT ?",
+                (cursor, upto, batch_size),
+            )]
+            if not ids:
+                break
+            cursor = ids[-1]
+            total += conn.execute(
+                "UPDATE events SET payload='' WHERE id BETWEEN ? AND ? AND payload<>''",
+                (ids[0], ids[-1]),
+            ).rowcount
+    return total
+
+
+def purge_old_events(
+    api_log_days: int = 7,
+    update_days: int = 14,
+    other_days: int = 60,
+    max_upto: int | None = None,
+    batch_size: int = 5000,
+    max_batches: int = 20,
+) -> int:
+    flush_queue()
+    if batch_size <= 0 or max_batches <= 0 or not ARCHIVE_PATH.is_file():
+        return 0
+    _ensure_schema(ARCHIVE_PATH)
+    now = datetime.now(timezone.utc)
+    api_cutoff = (now - timedelta(days=api_log_days)).isoformat()
+    update_cutoff = (now - timedelta(days=update_days)).isoformat()
+    other_cutoff = (now - timedelta(days=other_days)).isoformat()
+    total = 0
+    with closing(sqlite3.connect(ARCHIVE_PATH, timeout=15)) as conn:
+        conn.execute("PRAGMA synchronous=NORMAL")
+        row = conn.execute("SELECT position FROM delivery WHERE channel_id=0 AND stream='purge_cursor'").fetchone()
+        cursor = row[0] if row else 0
+        bounds = conn.execute("SELECT MIN(id), MAX(id) FROM events").fetchone()
+        if not bounds or bounds[0] is None:
+            return 0
+        min_id, max_id = bounds
+        lo = conn.execute("SELECT MIN(id) FROM events WHERE id>?", (cursor,)).fetchone()[0]
+        if lo is None:
+            lo = min_id
+        for batch_num in range(1, max_batches + 1):
+            hi = min(lo + batch_size - 1, max_id)
+            with conn:
+                if max_upto is None:
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM events
+                        WHERE id BETWEEN ? AND ?
+                          AND (
+                              (kind IN ('telegram.api', 'log') AND recorded_at < ?)
+                              OR (kind = 'telegram.update' AND recorded_at < ?)
+                              OR (kind NOT IN ('telegram.api', 'log', 'telegram.update') AND recorded_at < ?)
+                          )
+                        """,
+                        (lo, hi, api_cutoff, update_cutoff, other_cutoff),
+                    ).rowcount
+                else:
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM events
+                        WHERE id BETWEEN ? AND ?
+                          AND (
+                              (kind IN ('telegram.api', 'log') AND recorded_at < ?)
+                              OR (kind = 'telegram.update' AND recorded_at < ?)
+                              OR (kind NOT IN ('telegram.api', 'log', 'telegram.update') AND recorded_at < ? AND id <= ?)
+                          )
+                        """,
+                        (lo, hi, api_cutoff, update_cutoff, other_cutoff, max_upto),
+                    ).rowcount
+                total += deleted
+                next_lo = conn.execute("SELECT MIN(id) FROM events WHERE id>?", (hi,)).fetchone()[0]
+                next_cursor = 0 if next_lo is None else hi
+                conn.execute(
+                    "INSERT OR REPLACE INTO delivery (channel_id, stream, position) VALUES (0, 'purge_cursor', ?)",
+                    (next_cursor,),
+                )
+            if batch_num % 10 == 0:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            if next_lo is None:
+                break
+            lo = next_lo
+    return total
 
 
 def compact(min_waste_bytes=32 * 1024 * 1024):
-    with connection() as conn:
-        size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
-        live = sum(conn.execute(f"SELECT COALESCE(SUM(length({column})), 0) + COUNT(*) * 64 FROM {table}").fetchone()[0]
-                   for table, column in (("events", "payload"), ("files", "path"), ("media", "file_id"), ("request_cards", "state"),
-                                         ("upload_paths", "path"), ("upload_copies", "sha256"), ("upload_parts", "file_id")))
-    if size - live < min_waste_bytes:
+    flush_queue()
+    if not ARCHIVE_PATH.is_file():
         return False
     with closing(sqlite3.connect(ARCHIVE_PATH, timeout=15, isolation_level=None)) as conn:
-        conn.execute("VACUUM")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        auto_vac = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if auto_vac != 2 or freelist <= 0 or freelist * page_size < min_waste_bytes:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return False
+        conn.execute("PRAGMA incremental_vacuum(2000)").fetchall()
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
     return True
 
 
 def initialize_readable_feed(channel_id, previous_channel_id=0):
+    flush_queue()
     with connection() as conn:
         conn.execute("""
             INSERT OR IGNORE INTO delivery (channel_id, stream, position)
@@ -299,6 +531,7 @@ def update_media(media_id, path=None, retry_at=0):
 
 
 def snapshot_archive(destination: Path):
+    flush_queue()
     if not ARCHIVE_PATH.is_file():
         return None
     with connection() as source, closing(sqlite3.connect(destination)) as target:

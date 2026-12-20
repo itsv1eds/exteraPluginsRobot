@@ -136,9 +136,11 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def can_manage(channel: Optional[Dict[str, Any]], user_id: int) -> bool:
+def can_manage(channel: Optional[Dict[str, Any]], user_id: int, is_super: bool = False) -> bool:
     if not isinstance(channel, dict):
         return False
+    if is_super:
+        return True
     if channel.get("owner_user_id") == user_id:
         return True
     return user_id in (channel.get("admin_ids") or [])

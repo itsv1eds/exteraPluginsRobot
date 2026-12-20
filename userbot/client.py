@@ -16,8 +16,8 @@ from telethon.tl.types import DocumentAttributeFilename, Message, MessageEntityB
 from telethon.extensions import html as telethon_html
 
 from core.channel_parser import parse_channel_post
-from core.storage import load_plugins, save_plugins, load_icons, save_icons, load_config
-from bot.cache import invalidate
+from core.storage import load_plugins, save_plugins, load_icons, save_icons
+from bot.cache import get_config, invalidate
 from bot import limits
 from bot.formatting import split_html, utf16_length
 from core.catalog import invalidate_catalog_cache
@@ -25,11 +25,14 @@ from core.catalog import invalidate_catalog_cache
 logger = logging.getLogger(__name__)
 
 
-CONFIG = load_config()
-SYNC_CHANNEL_USERNAME = CONFIG.get("channel", {}).get("username", "exteraPluginsSup")
-SYNC_CHANNEL_ID = CONFIG.get("channel", {}).get("id", -1003869091631)
-ICONS_CHANNEL_USERNAME = CONFIG.get("icons_channel", {}).get("username", "exteraIcons")
-ICONS_CHANNEL_ID = CONFIG.get("icons_channel", {}).get("id", None)
+def _message_link(config: Dict[str, Any], entity: Any, message_id: int) -> str:
+    username = (
+        getattr(entity, "username", None)
+        or (config.get("channel") or {}).get("username")
+        or config.get("publish_channel")
+        or ""
+    ).lstrip("@")
+    return f"https://t.me/{username}/{message_id}" if username else ""
 
 
 def _supports_collapsed_blockquote() -> bool:
@@ -100,7 +103,7 @@ class UserbotClient:
     async def get_instance(cls) -> Optional["UserbotClient"]:
         async with cls._lock:
             if cls._instance is None:
-                userbot_config = CONFIG.get("userbot", {})
+                userbot_config = get_config().get("userbot", {})
                 api_id = userbot_config.get("api_id")
                 api_hash = userbot_config.get("api_hash")
                 
@@ -168,30 +171,46 @@ class UserbotClient:
     
     async def get_publish_entity(self):
         if not self._publish_entity:
-            try:
-                self._publish_entity = await self.client.get_entity(SYNC_CHANNEL_ID)
-            except Exception:
-                channel = CONFIG.get("publish_channel", "exteraPluginsSup")
-                self._publish_entity = await self.client.get_entity(channel)
+            cfg = get_config()
+            channel_id = (cfg.get("channel") or {}).get("id")
+            channel_ref = cfg.get("publish_channel") or (cfg.get("channel") or {}).get("username") or "exteraPluginsSup"
+            if channel_id:
+                try:
+                    self._publish_entity = await self.client.get_entity(channel_id)
+                except Exception:
+                    self._publish_entity = await self.client.get_entity(channel_ref)
+            else:
+                self._publish_entity = await self.client.get_entity(channel_ref)
         return self._publish_entity
     
     async def get_sync_entity(self):
         if not self._sync_entity:
-            try:
-                self._sync_entity = await self.client.get_entity(SYNC_CHANNEL_ID)
-            except Exception:
-                self._sync_entity = await self.client.get_entity(SYNC_CHANNEL_USERNAME)
+            cfg = get_config()
+            ch = cfg.get("channel") or {}
+            channel_id = ch.get("id")
+            channel_username = ch.get("username", "exteraPluginsSup")
+            if channel_id:
+                try:
+                    self._sync_entity = await self.client.get_entity(channel_id)
+                except Exception:
+                    self._sync_entity = await self.client.get_entity(channel_username)
+            else:
+                self._sync_entity = await self.client.get_entity(channel_username)
         return self._sync_entity
 
     async def get_icons_sync_entity(self):
         if not self._icons_sync_entity:
+            cfg = get_config()
+            ch = cfg.get("icons_channel") or {}
+            icons_id = ch.get("id")
+            icons_username = ch.get("username", "exteraIcons")
             try:
-                if ICONS_CHANNEL_ID:
-                    self._icons_sync_entity = await self.client.get_entity(ICONS_CHANNEL_ID)
+                if icons_id:
+                    self._icons_sync_entity = await self.client.get_entity(icons_id)
                 else:
                     raise ValueError("Missing icons channel ID")
             except Exception:
-                self._icons_sync_entity = await self.client.get_entity(ICONS_CHANNEL_USERNAME)
+                self._icons_sync_entity = await self.client.get_entity(icons_username)
         return self._icons_sync_entity
 
     async def resolve_discussion_message(self, message_id: int) -> tuple[int, int] | None:
@@ -358,9 +377,8 @@ class UserbotClient:
             message = await _guard(self.client.send_message(
                 entity, parsed_text, formatting_entities=entities, link_preview=False,
             ), "send_message")
-        channel_username = CONFIG.get("publish_channel", "xzcvzxa")
         return {"message_id": message.id, "chat_id": entity.id,
-                "link": f"https://t.me/{channel_username}/{message.id}"}
+                "link": _message_link(get_config(), entity, message.id)}
 
 
     async def publish_post(self, text: str) -> Dict[str, Any]:
@@ -373,12 +391,10 @@ class UserbotClient:
             link_preview=False,
         ), "send_message")
 
-        channel_username = CONFIG.get("publish_channel", "xzcvzxa")
-
         return {
             "message_id": message.id,
             "chat_id": entity.id,
-            "link": f"https://t.me/{channel_username}/{message.id}",
+            "link": _message_link(get_config(), entity, message.id),
         }
 
 
@@ -423,12 +439,10 @@ class UserbotClient:
             schedule=schedule_date,
         ), "send_message")
 
-        channel_username = CONFIG.get("publish_channel", "xzcvzxa")
-
         return {
             "message_id": message.id,
             "chat_id": entity.id,
-            "link": f"https://t.me/{channel_username}/{message.id}",
+            "link": _message_link(get_config(), entity, message.id),
             "scheduled_at": schedule_date.isoformat(),
         }
 
@@ -479,11 +493,10 @@ class UserbotClient:
         if split:
             await self._send_description(entity, text, message_id)
             updated = True
-        channel_username = CONFIG.get("publish_channel", "xzcvzxa")
         return {
             "message_id": message_id,
             "chat_id": entity.id,
-            "link": f"https://t.me/{channel_username}/{message_id}",
+            "link": _message_link(get_config(), entity, message_id),
             "updated": updated,
         }
 
@@ -571,7 +584,8 @@ class UserbotClient:
         plugin_entity = await self.get_sync_entity()
         await sync_entity(plugin_entity, "plugins")
 
-        if ICONS_CHANNEL_ID or ICONS_CHANNEL_USERNAME:
+        icons_cfg = get_config().get("icons_channel") or {}
+        if icons_cfg.get("id") or icons_cfg.get("username"):
             icons_entity = await self.get_icons_sync_entity()
             await sync_entity(icons_entity, "icons")
 
@@ -646,7 +660,7 @@ class UserbotClient:
         if content_type:
             parsed.is_plugin = (content_type == "plugin")
         
-        entry = parsed.to_catalog_entry(entity.id, SYNC_CHANNEL_USERNAME)
+        entry = parsed.to_catalog_entry(entity.id, getattr(entity, "username", None) or "")
         
         if file_msg:
             file_info = self._get_file_info(file_msg)
@@ -671,7 +685,7 @@ class UserbotClient:
         if content_type:
             parsed.is_plugin = (content_type == "plugin")
         
-        entry = parsed.to_catalog_entry(entity.id, SYNC_CHANNEL_USERNAME)
+        entry = parsed.to_catalog_entry(entity.id, getattr(entity, "username", None) or "")
         
         file_info = self._get_file_info(msg)
         if file_info:

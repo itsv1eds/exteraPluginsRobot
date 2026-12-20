@@ -1,9 +1,11 @@
 from collections import Counter
 from functools import lru_cache
+import html
 from io import BytesIO
 import json
 from pathlib import Path
 import random
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .texts import wt as t
@@ -103,6 +105,8 @@ def _normalize_handle(handle: Optional[str]) -> str:
     if not handle:
         return ""
     cleaned = str(handle).strip().lstrip("@").lower()
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,64}", cleaned):
+        return ""
     return cleaned
 
 
@@ -179,19 +183,47 @@ def _choose_archetype_key(
     return "wrapped_arch_explorer"
 
 
+def snapshot_wrapped_sources() -> Dict[str, Any]:
+    plugins_raw = (load_plugins() or {}).get("plugins") or []
+    subs_raw = (load_subscriptions() or {}).get("subscriptions") or {}
+    stats_raw = load_stats() or {}
+    users_raw = (load_users() or {}).get("users") or {}
+    return {
+        "plugins": list(plugins_raw),
+        "subscriptions": {
+            uid: list(slugs) if isinstance(slugs, list) else slugs
+            for uid, slugs in list(subs_raw.items())
+        },
+        "plugin_opens": dict(list((stats_raw.get("plugin_opens") or {}).items())),
+        "moderation_activity": list(stats_raw.get("moderation_activity") or []),
+        "users": {
+            uid: dict(rec) if isinstance(rec, dict) else rec
+            for uid, rec in list(users_raw.items())
+        },
+    }
+
+
 def resolve_wrapped_target(
     raw_arg: Optional[str],
     default_user_id: int,
     default_username: Optional[str] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Optional[str]]:
     token = (raw_arg or "").strip()
     if not token:
         return int(default_user_id), default_username
 
-    users_map = (load_users() or {}).get("users") or {}
-    stats_doc = load_stats() or {}
-    mod_activity = stats_doc.get("moderation_activity") or []
-    plugins_list = (load_plugins() or {}).get("plugins") or []
+    if snapshot is None:
+        users_map = {
+            uid: dict(rec) if isinstance(rec, dict) else rec
+            for uid, rec in list(((load_users() or {}).get("users") or {}).items())
+        }
+        mod_activity = list((load_stats() or {}).get("moderation_activity") or [])
+        plugins_list = list((load_plugins() or {}).get("plugins") or [])
+    else:
+        users_map = snapshot.get("users") or {}
+        mod_activity = snapshot.get("moderation_activity") or []
+        plugins_list = snapshot.get("plugins") or []
 
     if token.isdigit():
         target_id = int(token)
@@ -244,15 +276,16 @@ def build_wrapped_data(
     username: Optional[str] = None,
     lang: str = "ru",
     include_moderation: bool = True,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    plugins_data = load_plugins()
-    plugins_list = plugins_data.get("plugins") or []
-    subs_map = (load_subscriptions() or {}).get("subscriptions") or {}
-    stats_doc = load_stats() or {}
-    users_map = (load_users() or {}).get("users") or {}
+    src = snapshot if snapshot is not None else snapshot_wrapped_sources()
+    plugins_list = src.get("plugins") or []
+    subs_map = src.get("subscriptions") or {}
+    opens_map = src.get("plugin_opens") or {}
+    mod_activity = src.get("moderation_activity") or []
+    users_map = src.get("users") or {}
     channel_snap = load_channel_snapshot()
     channel_plugins = channel_snap.get("plugins") or {}
-    opens_map = stats_doc.get("plugin_opens") or {}
 
     by_slug: Dict[str, Dict[str, Any]] = {}
     for p in plugins_list:
@@ -334,7 +367,6 @@ def build_wrapped_data(
         )
     authored.sort(key=lambda x: (-x["views"], -x["subs"], -x["opens"]))
 
-    mod_activity = stats_doc.get("moderation_activity") or []
     mod_totals_by_uid: Counter = Counter()
     user_mod = {"total": 0, "votes_yes": 0, "votes_no": 0, "decisions": 0, "published": 0, "rejected": 0}
     for ev in mod_activity:
@@ -457,6 +489,7 @@ def build_wrapped_data(
     }
 
 
+@lru_cache(maxsize=64)
 def _load_mono_font(size: int, bold: bool = False, lang: str = "ru"):
     if lang == "zh":
         for path in FONT_CANDIDATES_CJK:
@@ -487,6 +520,7 @@ def _load_mono_font(size: int, bold: bool = False, lang: str = "ru"):
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=16)
 def _load_sans_bold_font(size: int):
     for path, idx in FONT_CANDIDATES_SANS_BOLD:
         if not Path(path).is_file():
@@ -535,8 +569,16 @@ def _draw_dashed_line(d, x1: int, x2: int, y: int, color: Tuple[int, int, int, i
         x += dash + gap
 
 
-def _apply_paper_grain(paper_layer, rx1: int, ry1: int, rx2: int, ry2: int, seed: int) -> None:
-    tile_s = 128
+@lru_cache(maxsize=1)
+def _load_header_logo():
+    if Image is None or not HEADER_LOGO_PATH.is_file():
+        return None
+    with Image.open(HEADER_LOGO_PATH) as opened:
+        return opened.convert("RGBA").resize((362, 118), resample=Image.LANCZOS)
+
+
+@lru_cache(maxsize=4)
+def _build_grain_tile(seed: int, tile_s: int = 128):
     rng = random.Random(seed)
     tile = Image.new("RGBA", (tile_s, tile_s), (0, 0, 0, 0))
     tp = tile.load()
@@ -544,6 +586,12 @@ def _apply_paper_grain(paper_layer, rx1: int, ry1: int, rx2: int, ry2: int, seed
         for tx in range(tile_s):
             if rng.random() < 0.5:
                 tp[tx, ty] = (59, 59, 59, 13)
+    return tile
+
+
+def _apply_paper_grain(paper_layer, rx1: int, ry1: int, rx2: int, ry2: int, seed: int) -> None:
+    tile_s = 128
+    tile = _build_grain_tile(seed, tile_s)
     noise_full = Image.new("RGBA", paper_layer.size, (0, 0, 0, 0))
     for ny in range(ry1, ry2, tile_s):
         for nx in range(rx1, rx2, tile_s):
@@ -726,8 +774,8 @@ def render_wrapped_receipt_png(data: Dict[str, Any], mode: str = "personal") -> 
     _apply_paper_grain(paper_layer, rx1, ry1, rx2, ry2, seed=1488)
     img.alpha_composite(paper_layer)
 
-    if HEADER_LOGO_PATH.is_file():
-        logo_im = Image.open(HEADER_LOGO_PATH).convert("RGBA").resize((362, 118), resample=Image.LANCZOS)
+    logo_im = _load_header_logo()
+    if logo_im is not None:
         img.alpha_composite(logo_im, (360, 114))
         d = ImageDraw.Draw(img)
     else:
@@ -857,9 +905,9 @@ def render_wrapped_caption(data: Dict[str, Any], mode: str = "personal") -> str:
         return t(
             "wrapped_creator_caption",
             lang,
-            username=data["username"],
-            archetype=data["archetype_label"],
-            archetype_desc=data.get("archetype_desc", ""),
+            username=html.escape(str(data["username"])),
+            archetype=html.escape(str(data["archetype_label"])),
+            archetype_desc=html.escape(str(data.get("archetype_desc", ""))),
             count=len(data["authored"]),
             views=_fmt_compact(data["authored_views"]),
             subs=data["authored_subs"],
@@ -867,9 +915,9 @@ def render_wrapped_caption(data: Dict[str, Any], mode: str = "personal") -> str:
     return t(
         "wrapped_personal_caption",
         lang,
-        username=data["username"],
-        archetype=data["archetype_label"],
-        archetype_desc=data.get("archetype_desc", ""),
+        username=html.escape(str(data["username"])),
+        archetype=html.escape(str(data["archetype_label"])),
+        archetype_desc=html.escape(str(data.get("archetype_desc", ""))),
         subs=data["sub_count"],
         updates=data["caught_updates"],
     )
@@ -892,21 +940,24 @@ def render_wrapped_inline_text(data: Dict[str, Any], mode: str = "personal") -> 
         ]
         return f"<b>exteraPlugins Wrapped 2026</b>\n<pre>{chr(10).join(lines)}</pre>"
 
+    username = html.escape(str(data["username"]))
+    archetype_label = html.escape(str(data["archetype_label"]))
     lines = [
         "EXTERA PLUGINS · RECEIPT #2026",
         "------------------------------",
-        f"USER ........ {data['username']}",
-        f"ARCHETYPE ... {data['archetype_label']}",
+        f"USER ........ {username}",
+        f"ARCHETYPE ... {archetype_label}",
     ]
     authored = data.get("authored") or []
     if authored:
+        top_hit = html.escape(_truncate(str(authored[0]["name"]), 18))
         lines.extend(
             [
                 f"PLUGINS ..... {len(authored)}",
                 f"VIEWS ....... {_fmt_compact(data['authored_views'])}",
                 f"REACTIONS ... {data['authored_reactions']:,}",
                 f"SUBSCRIBERS . {data['authored_subs']:,}",
-                f"TOP HIT ..... {_truncate(authored[0]['name'], 18)}",
+                f"TOP HIT ..... {top_hit}",
             ]
         )
     else:
@@ -914,10 +965,10 @@ def render_wrapped_inline_text(data: Dict[str, Any], mode: str = "personal") -> 
             [
                 f"SUBS ........ {data['sub_count']}",
                 f"UPDATES ..... {data['caught_updates']}",
-                f"CATEGORY .... {(data['top_category'] or 'all').upper()}",
+                f"CATEGORY .... {html.escape(str((data['top_category'] or 'all').upper()))}",
             ]
         )
         if data.get("top_author"):
-            lines.append(f"FAV AUTHOR .. {_truncate(data['top_author'], 18)}")
+            lines.append(f"FAV AUTHOR .. {html.escape(_truncate(str(data['top_author']), 18))}")
     lines.append("------------------------------")
-    return f"<b>exteraPlugins Wrapped 2026 — {data['username']}</b>\n<pre>{chr(10).join(lines)}</pre>"
+    return f"<b>exteraPlugins Wrapped 2026 — {username}</b>\n<pre>{chr(10).join(lines)}</pre>"

@@ -91,27 +91,35 @@ def admin_notification_preferences(user_id: int | None) -> dict[str, bool]:
 
 
 async def notify_admins_event(bot, event: str, text: str) -> int:
-    from aiogram.enums import ParseMode
+    targets = [
+        int(admin_id)
+        for admin_id in get_admins_super()
+        if admin_notification_enabled(int(admin_id), event)
+        and not _notification_unreachable(bot, admin_id)
+    ]
+    if not targets:
+        return 0
+    semaphore = asyncio.Semaphore(4)
 
-    sent = 0
-    for admin_id in get_admins_super():
-        if not admin_notification_enabled(int(admin_id), event):
-            continue
-        if _notification_unreachable(bot, admin_id):
-            continue
-        try:
-            await bot.send_message(
-                int(admin_id), text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-            sent += 1
-        except Exception as exc:
-            if _notification_unreachable(bot, admin_id, exc):
-                logger.info("event=admin_notify.unreachable admin=%s type=%s", admin_id, event)
-            else:
-                logger.exception("event=admin_notify.failed admin=%s type=%s", admin_id, event)
-    return sent
+    async def send_one(admin_id: int) -> int:
+        async with semaphore:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                return 1
+            except Exception as exc:
+                if _notification_unreachable(bot, admin_id, exc):
+                    logger.info("event=admin_notify.unreachable admin=%s type=%s", admin_id, event)
+                else:
+                    logger.exception("event=admin_notify.failed admin=%s type=%s", admin_id, event)
+                return 0
+
+    results = await asyncio.gather(*(send_one(admin_id) for admin_id in targets), return_exceptions=True)
+    return sum(item for item in results if isinstance(item, int))
 
 
 def admin_notification_enabled(user_id: int | None, event: str) -> bool:
@@ -195,9 +203,17 @@ def _comment_media_count(entry: dict[str, Any] | None) -> int:
     return len([m for m in (payload.get("comment_media") or []) if isinstance(m, dict) and m.get("file_id")])
 
 
-async def send_review_notification(bot, chat_id: int, entry: dict[str, Any], text: str, file_path: str | None) -> None:
+async def send_review_notification(
+    bot,
+    chat_id: int,
+    entry: dict[str, Any],
+    text: str,
+    file_path: str | None,
+    *,
+    commit: bool = True,
+) -> tuple[str, dict[str, Any]] | None:
     if _notification_unreachable(bot, chat_id):
-        return
+        return None
     request_id = str(entry.get("id") or "")
     payload = entry.get("payload", {}) if isinstance(entry.get("payload"), dict) else {}
     if payload.get("moderation_forum_text"):
@@ -244,9 +260,6 @@ async def send_review_notification(bot, chat_id: int, entry: dict[str, Any], tex
                 disable_notification=True,
             )
             sent_message_ids.append(int(file_msg.message_id))
-        mapping = payload.get("admin_notify_messages")
-        if not isinstance(mapping, dict):
-            mapping = {}
         info: dict[str, Any] = {
             "chat_id": int(chat_id),
             "kind": "text",
@@ -255,9 +268,14 @@ async def send_review_notification(bot, chat_id: int, entry: dict[str, Any], tex
         }
         if file_msg:
             info["file_message_id"] = int(file_msg.message_id)
-        mapping[str(chat_id)] = info
-        payload["admin_notify_messages"] = mapping
-        update_request_payload(request_id, {"admin_notify_messages": mapping})
+        if commit:
+            mapping = payload.get("admin_notify_messages")
+            if not isinstance(mapping, dict):
+                mapping = {}
+            mapping[str(chat_id)] = info
+            payload["admin_notify_messages"] = mapping
+            update_request_payload(request_id, {"admin_notify_messages": mapping})
+        return str(chat_id), info
     except Exception as exc:
         for message_id in reversed(sent_message_ids):
             try:
@@ -275,8 +293,9 @@ async def send_review_notification(bot, chat_id: int, entry: dict[str, Any], tex
                 "event=submission.notify_review_target.unreachable request_id=%s chat_id=%s reason=%s",
                 request_id, chat_id, str(exc).split(" - ")[-1],
             )
-            return
+            return None
         logger.warning("event=submission.notify_review_target.failed request_id=%s chat_id=%s", request_id, chat_id, exc_info=True)
+        return None
 
 
 async def send_review_notifications(bot, entry: dict[str, Any], text: str, file_path: str | None) -> None:
@@ -294,8 +313,29 @@ async def send_review_notifications(bot, entry: dict[str, Any], text: str, file_
         if str(x).lstrip("-").isdigit() and admin_notification_enabled(int(x), event)
     }
     targets = sorted(admin_targets | set(notification_chat_ids()))
-    for chat_id in targets:
-        await send_review_notification(bot, chat_id, entry, text, file_path)
+    if not targets:
+        return
+    semaphore = asyncio.Semaphore(4)
+
+    async def send_one(chat_id: int) -> tuple[str, dict[str, Any]] | None:
+        async with semaphore:
+            return await send_review_notification(bot, chat_id, entry, text, file_path, commit=False)
+
+    results = await asyncio.gather(*(send_one(chat_id) for chat_id in targets), return_exceptions=True)
+    updates: dict[str, dict[str, Any]] = {}
+    for result in results:
+        if isinstance(result, tuple) and len(result) == 2:
+            chat_key, info = result
+            updates[str(chat_key)] = info
+    if not updates:
+        return
+    existing = payload.get("admin_notify_messages")
+    mapping = dict(existing) if isinstance(existing, dict) else {}
+    mapping.update(updates)
+    payload["admin_notify_messages"] = mapping
+    request_id = str(entry.get("id") or "")
+    if request_id:
+        update_request_payload(request_id, {"admin_notify_messages": mapping})
 
 
 async def refresh_admin_notify_messages(bot, entry: dict) -> None:
@@ -312,7 +352,43 @@ async def refresh_admin_notify_messages(bot, entry: dict) -> None:
     text = forum_text_with_votes(entry)
     request_type = str(entry.get("type") or "new")
     media_count = _comment_media_count(entry)
+    superadmins = set(get_admins_super())
+    submit_label = t("admin_submit_delete", "ru") if request_type == "delete" else None
+    submit_callback = f"adm:delete:{request_id}" if request_type == "delete" else None
+    allow_vote = request_type != "delete"
+    semaphore = asyncio.Semaphore(4)
 
+    async def refresh_one(chat_id: int, message_id: int) -> None:
+        reply_markup = admin_review_kb(
+            request_id,
+            user_id,
+            submit_label=submit_label,
+            submit_callback=submit_callback,
+            allow_publish=request_type == "delete" and chat_id in superadmins,
+            allow_vote=allow_vote,
+            media_count=media_count,
+        )
+        async with semaphore:
+            try:
+                await bot.edit_message_text(
+                    text,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                try:
+                    await bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        reply_markup=reply_markup,
+                    )
+                except Exception:
+                    pass
+
+    tasks = []
     for chat_id_str, info in mapping.items():
         if not isinstance(info, dict):
             continue
@@ -323,40 +399,9 @@ async def refresh_admin_notify_messages(bot, entry: dict) -> None:
             continue
         if not message_id:
             continue
-        try:
-            await bot.edit_message_text(
-                text,
-                chat_id=chat_id,
-                message_id=message_id,
-                parse_mode=ParseMode.HTML,
-                reply_markup=admin_review_kb(
-                    request_id,
-                    user_id,
-                    submit_label=t("admin_submit_delete", "ru") if request_type == "delete" else None,
-                    submit_callback=f"adm:delete:{request_id}" if request_type == "delete" else None,
-                    allow_publish=request_type == "delete" and chat_id in get_admins_super(),
-                    allow_vote=request_type != "delete",
-                    media_count=media_count,
-                ),
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            try:
-                await bot.edit_message_reply_markup(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    reply_markup=admin_review_kb(
-                        request_id,
-                        user_id,
-                        submit_label=t("admin_submit_delete", "ru") if request_type == "delete" else None,
-                        submit_callback=f"adm:delete:{request_id}" if request_type == "delete" else None,
-                        allow_publish=request_type == "delete" and chat_id in get_admins_super(),
-                        allow_vote=request_type != "delete",
-                        media_count=media_count,
-                    ),
-                )
-            except Exception:
-                pass
+        tasks.append(refresh_one(chat_id, message_id))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def finalize_admin_notify_messages(
@@ -476,39 +521,50 @@ async def notify_superadmins_if_threshold(bot, entry: dict) -> None:
             f"{vote_summary(entry)}"
         )
 
-    delivered = 0
-    for admin_id in get_admins_super():
-        if not admin_notification_enabled(int(admin_id), "threshold"):
-            continue
-        if _notification_unreachable(bot, admin_id):
-            continue
-        try:
-            reply_markup = (
-                admin_appeal_decision_kb(request_id, lang=get_lang(admin_id))
-                if is_appeal else
-                admin_review_kb(
-                    request_id,
-                    0,
-                    submit_label=t("admin_submit_delete", get_lang(admin_id)) if entry.get("type") == "delete" else None,
-                    submit_callback=f"adm:delete:{request_id}" if entry.get("type") == "delete" else None,
-                    lang=get_lang(admin_id),
-                    allow_vote=entry.get("type") != "delete",
-                    media_count=_comment_media_count(entry),
+    targets = [
+        int(admin_id)
+        for admin_id in get_admins_super()
+        if admin_notification_enabled(int(admin_id), "threshold")
+        and not _notification_unreachable(bot, admin_id)
+    ]
+    if not targets:
+        return
+    semaphore = asyncio.Semaphore(4)
+    request_type = entry.get("type")
+    media_count = _comment_media_count(entry)
+
+    async def send_one(admin_id: int) -> int:
+        async with semaphore:
+            try:
+                lang = get_lang(admin_id)
+                reply_markup = (
+                    admin_appeal_decision_kb(request_id, lang=lang)
+                    if is_appeal
+                    else admin_review_kb(
+                        request_id,
+                        0,
+                        submit_label=t("admin_submit_delete", lang) if request_type == "delete" else None,
+                        submit_callback=f"adm:delete:{request_id}" if request_type == "delete" else None,
+                        lang=lang,
+                        allow_vote=request_type != "delete",
+                        media_count=media_count,
+                    )
                 )
-            )
-            await bot.send_message(
-                admin_id,
-                text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=not is_appeal,
-                link_preview_options=link_preview_options("appeal", lang=get_lang(admin_id)) if is_appeal else None,
-                reply_markup=reply_markup,
-            )
-            delivered += 1
-        except Exception as exc:
-            _notification_unreachable(bot, admin_id, exc)
-            continue
-    if delivered:
+                await bot.send_message(
+                    admin_id,
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=not is_appeal,
+                    link_preview_options=link_preview_options("appeal", lang=lang) if is_appeal else None,
+                    reply_markup=reply_markup,
+                )
+                return 1
+            except Exception as exc:
+                _notification_unreachable(bot, admin_id, exc)
+                return 0
+
+    results = await asyncio.gather(*(send_one(admin_id) for admin_id in targets), return_exceptions=True)
+    if sum(item for item in results if isinstance(item, int)):
         update_request_payload(
             request_id,
             {"moderation_threshold_notified_at": datetime.now(timezone.utc).isoformat()},

@@ -31,6 +31,7 @@ class UserFlow(StatesGroup):
     entering_publish_not_before = State()
     entering_moderation_vote_reason = State()
     choosing_moderation_vote_templates = State()
+    entering_duplicate_query = State()
     entering_joinly_chat = State()
     entering_appeal = State()
     entering_moderation_contact = State()
@@ -77,3 +78,4 @@ class AdminFlow(StatesGroup):
     entering_sync_version = State()
     entering_sync_catalog = State()
     entering_erase_id = State()
+    entering_duplicate_query = State()

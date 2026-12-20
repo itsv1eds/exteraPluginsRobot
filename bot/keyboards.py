@@ -1141,6 +1141,92 @@ def moderation_vote_template_kb(request_id: str, owner_id: int, templates: List[
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def duplicate_target_menu_kb(
+    owner_id: int,
+    token: str,
+    lang: str = "ru",
+    prefix: str = "mvd",
+    kind: str = "both",
+    selected_count: int = 0,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if kind in {"plugin", "both"}:
+        rows.append([_btn(t("dup_btn_catalog", lang), callback_data=f"{prefix}:cat:{owner_id}:{token}", icon="search", style="success")])
+    if kind in {"feature", "both"}:
+        rows.append([
+            _btn(t("dup_btn_extera", lang), callback_data=f"{prefix}:f:e:0:{owner_id}:{token}", icon="settings"),
+            _btn(t("dup_btn_ayugram", lang), callback_data=f"{prefix}:f:a:0:{owner_id}:{token}", icon="tools"),
+        ])
+        rows.append([
+            _btn(t("dup_btn_hidden", lang), callback_data=f"{prefix}:f:h:0:{owner_id}:{token}", icon="lock"),
+            _btn(t("dup_btn_search_feature", lang), callback_data=f"{prefix}:fs:{owner_id}:{token}", icon="search"),
+        ])
+    rows.append([_btn(t("dup_btn_custom", lang), callback_data=f"{prefix}:own:{owner_id}:{token}", icon="edit")])
+    if selected_count > 0:
+        rows.append([
+            _btn(t("dup_btn_done", lang, count=selected_count), callback_data=f"{prefix}:done:{owner_id}:{token}", icon="yes", style="success"),
+            _btn(t("dup_btn_clear", lang), callback_data=f"{prefix}:clr:{owner_id}:{token}", icon="delete", style="danger"),
+        ])
+    rows.append([_back(lang, f"{prefix}:back:{owner_id}:{token}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def duplicate_results_kb(
+    labels: list[str],
+    owner_id: int,
+    token: str,
+    search_cb: str,
+    lang: str = "ru",
+    prefix: str = "mvd",
+    selected_indices: set[int] | None = None,
+    selected_count: int = 0,
+) -> InlineKeyboardMarkup:
+    selected = selected_indices or set()
+    rows = [
+        [_btn((f"✅ {label}" if idx in selected else label)[:56], callback_data=f"{prefix}:pick:{idx}:{owner_id}:{token}", icon="plugin")]
+        for idx, label in enumerate(labels)
+    ]
+    rows.append([
+        _btn(t("btn_search", lang), callback_data=search_cb, icon="search"),
+        _btn(t("dup_btn_custom", lang), callback_data=f"{prefix}:own:{owner_id}:{token}", icon="edit"),
+    ])
+    if selected_count > 0:
+        rows.append([
+            _btn(t("dup_btn_done", lang, count=selected_count), callback_data=f"{prefix}:done:{owner_id}:{token}", icon="yes", style="success"),
+        ])
+    rows.append([_back(lang, f"{prefix}:menu:{owner_id}:{token}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def duplicate_features_page_kb(
+    labels: list[str],
+    page: int,
+    total_pages: int,
+    scope: str,
+    owner_id: int,
+    token: str,
+    lang: str = "ru",
+    prefix: str = "mvd",
+    selected_indices: set[int] | None = None,
+    selected_count: int = 0,
+) -> InlineKeyboardMarkup:
+    selected = selected_indices or set()
+    rows = [
+        [_btn((f"✅ {label}" if idx in selected else label)[:56], callback_data=f"{prefix}:pick:{idx}:{owner_id}:{token}", icon="settings")]
+        for idx, label in enumerate(labels)
+    ]
+    _add_pager(rows, page, total_pages, f"{prefix}:f:{scope}:{owner_id}:{token}")
+    if selected_count > 0:
+        rows.append([
+            _btn(t("dup_btn_done", lang, count=selected_count), callback_data=f"{prefix}:done:{owner_id}:{token}", icon="yes", style="success"),
+        ])
+    rows.append([
+        _btn(t("dup_btn_search_feature", lang), callback_data=f"{prefix}:fs:{owner_id}:{token}", icon="search"),
+        _back(lang, f"{prefix}:menu:{owner_id}:{token}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def moderation_inline_vote_url_kb(bot_username: str, request_id: str, yes_count: int = 0, no_count: int = 0, lang: str = "ru") -> InlineKeyboardMarkup:
     token = request_deeplink_token(request_id)
     return InlineKeyboardMarkup(inline_keyboard=[

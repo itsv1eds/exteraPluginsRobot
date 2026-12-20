@@ -334,7 +334,7 @@ async def deliver_readable(bot, chat_id):
     after = await asyncio.to_thread(archive_log.position, chat_id, "readable")
     rows = await asyncio.to_thread(archive_log.next_events, after, 150)
     for number, kind, stamp, payload in rows:
-        if kind not in {"request", "audit", "telegram.update", "telegram.api"}:
+        if not payload or kind not in {"request", "audit", "telegram.update", "telegram.api"}:
             continue
         data = json.loads(payload)
         if kind == "request":

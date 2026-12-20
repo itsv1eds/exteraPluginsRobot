@@ -116,7 +116,7 @@ class _TelegramHTMLSanitizer(HTMLParser):
 
 
 def _norm(value: object) -> str:
-    return str(value or "").replace("\\n", "\n").strip()
+    return str(value or "").strip()
 
 
 def plain_html(value: object) -> str:
@@ -177,7 +177,7 @@ class _RichHTMLSanitizer(_TelegramHTMLSanitizer):
 
 
 def rich_html(value: object) -> str:
-    text = html.unescape(_norm(value))
+    text = _norm(value)
     if not text:
         return ""
     parser = _RichHTMLSanitizer()
@@ -187,7 +187,7 @@ def rich_html(value: object) -> str:
 
 
 def telegram_html(value: object) -> str:
-    text = html.unescape(_norm(value))
+    text = _norm(value)
     if not text:
         return ""
     parser = _TelegramHTMLSanitizer()

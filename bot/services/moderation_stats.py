@@ -260,16 +260,10 @@ def moderation_week(value: str) -> dict[str, Any]:
         requests = item.pop("requests")
         result.append({**item, "checked": len(requests)})
     result.sort(key=lambda item: (-item["checked"], item["username"].lower()))
-    snapshot = {
+    return {
         "week": key,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "moderators": result,
     }
-    weeks = doc.get("moderation_weeks")
-    weeks = dict(weeks) if isinstance(weeks, dict) else {}
-    weeks[key] = snapshot
-    doc["moderation_weeks"] = weeks
-    save_stats(doc)
-    return snapshot
 
 

@@ -26,7 +26,7 @@ from aiogram.types import (
     Message,
 )
 
-from bot.cache import get_admins
+from bot.cache import get_admins, get_admins_super
 from bot.context import get_lang
 from bot import limits
 from bot.formatting import plain_html, rich_html, telegram_html
@@ -620,10 +620,10 @@ def _preview_kb(lang: str, admin_mode: bool = False, autodel_label: str = "не�
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _autodel_label(data: dict, lang: str) -> str:
+def _autodel_label(data: dict, lang: str, tz: timezone | None = None) -> str:
     iso = data.get("poster_delete_at_iso")
     if iso:
-        return _fmt_local(iso)
+        return _fmt_local(iso, tz)
     return _AUTODEL_SHORT.get(int(data.get("poster_delete_after") or 0), "нет")
 
 
@@ -673,7 +673,7 @@ async def _render_preview(target, state: FSMContext) -> None:
         post_msg_ids = []
 
     admin_mode = bool(data.get("poster_admin_mode"))
-    control_kb = _preview_kb(lang, admin_mode, _autodel_label(data, lang), _repeat_label(data, lang),
+    control_kb = _preview_kb(lang, admin_mode, _autodel_label(data, lang, _tz_of(target)), _repeat_label(data, lang),
                              bool(data.get("poster_rich")))
     ctrl = await bot.send_message(chat_id, t("poster_preview_control", lang), reply_markup=control_kb,
                                   parse_mode=ParseMode.HTML)
@@ -783,7 +783,8 @@ async def on_autodel_date_input(message: Message, state: FSMContext) -> None:
     except ValueError:
         await message.answer(t("poster_err_bad_time", lang))
         return
-    delete_at_utc = naive.replace(tzinfo=TZ_DISPLAY).astimezone(timezone.utc)
+    tz = _tz_of(message)
+    delete_at_utc = naive.replace(tzinfo=tz).astimezone(timezone.utc)
     if delete_at_utc <= datetime.now(timezone.utc):
         await message.answer(t("poster_err_past_time", lang))
         return
@@ -1064,7 +1065,12 @@ async def on_post_delete(cb: CallbackQuery, state: FSMContext) -> None:
 
 def _is_post_id_query(query: InlineQuery) -> bool:
     q = (query.query or "").strip()
-    return bool(q) and poster.get_post(q) is not None
+    if not q or not query.from_user:
+        return False
+    post = poster.get_post(q)
+    if not post:
+        return False
+    return poster.can_manage(post, query.from_user.id, is_super=query.from_user.id in get_admins_super())
 
 
 def _inline_text_result(post_id: str, title: str, text: str, kb, rich_message=None) -> InlineQueryResultArticle:
@@ -1090,8 +1096,10 @@ def _inline_text_result(post_id: str, title: str, text: str, kb, rich_message=No
 @router.inline_query(_is_post_id_query)
 async def on_inline_post(query: InlineQuery) -> None:
     post = poster.get_post((query.query or "").strip())
-    if not post:
-        await answer_inline(query, [], cache_time=1, is_personal=False)
+    if not post or not query.from_user or not poster.can_manage(
+        post, query.from_user.id, is_super=query.from_user.id in get_admins_super()
+    ):
+        await answer_inline(query, [], cache_time=1, is_personal=True)
         return
     content = post.get("content") or {}
     text = poster.normalize_custom_emoji(content.get("html_text") or "") or "—"
@@ -1145,7 +1153,7 @@ async def on_inline_post(query: InlineQuery) -> None:
     else:
         result = _inline_text_result(post_id, title, fallback_text, kb, rich_message)
     try:
-        await answer_inline(query, [result], cache_time=1, is_personal=False)
+        await answer_inline(query, [result], cache_time=1, is_personal=True)
         logger.info("event=poster.inline.answered post_id=%s mode=%s", post_id,
                     "rich" if rich_message is not None else "media" if uses_cached_media else "text")
     except TelegramBadRequest as exc:
@@ -1161,5 +1169,5 @@ async def on_inline_post(query: InlineQuery) -> None:
             query,
             [_inline_text_result(post_id, title, fallback_text, kb)],
             cache_time=1,
-            is_personal=False,
+            is_personal=True,
         )

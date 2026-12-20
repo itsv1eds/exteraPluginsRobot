@@ -2,7 +2,6 @@ import logging
 import asyncio
 import re
 import time
-from copy import deepcopy
 from collections import OrderedDict
 from functools import partial
 from string import Formatter
@@ -29,14 +28,14 @@ router = Router()
 
 logger = logging.getLogger(__name__)
 _post_guard_unlock_tasks: dict[int, asyncio.Task] = {}
-_post_guard_permission_locks: dict[int, asyncio.Lock] = {}
+_post_guard_permission_locks: OrderedDict[int, asyncio.Lock] = OrderedDict()
 
 _ADMIN_STATUS_TTL = 60.0
 _WELCOME_DEDUPE_TTL = 60.0
 _WELCOME_CACHE_SIZE = 2000
 _SETTINGS_INPUT_FIELDS = ("WelcomeEditingUser", "PostRulesEditingUser", "PostLockEditingUser", "ReactionEditingUser")
 _me_cache: dict[int, Any] = {}
-_admin_status_cache: dict[int, tuple[float, bool]] = {}
+_admin_status_cache: OrderedDict[int, tuple[float, bool]] = OrderedDict()
 _welcome_permissions_cache: OrderedDict[tuple[int, int], tuple[float, str | None]] = OrderedDict()
 _recent_welcomes: OrderedDict[tuple[int, int, int], float] = OrderedDict()
 _welcome_in_flight: set[tuple[int, int, int]] = set()
@@ -86,6 +85,7 @@ async def _bot_is_admin(bot, chat_id: int) -> bool:
     now = time.monotonic()
     cached = _admin_status_cache.get(chat_id)
     if cached and (now - cached[0]) < _ADMIN_STATUS_TTL:
+        _admin_status_cache.move_to_end(chat_id)
         return cached[1]
     try:
         me = await _get_me_cached(bot)
@@ -94,6 +94,9 @@ async def _bot_is_admin(bot, chat_id: int) -> bool:
     except Exception:
         is_admin = False
     _admin_status_cache[chat_id] = (now, is_admin)
+    _admin_status_cache.move_to_end(chat_id)
+    while len(_admin_status_cache) > _WELCOME_CACHE_SIZE:
+        _admin_status_cache.popitem(last=False)
     return is_admin
 
 _DEFAULTS: dict[str, Any] = {
@@ -584,17 +587,15 @@ def _save_db(db: dict[str, Any]) -> None:
 
 def _get_setting(chat_id: int, key: str) -> Any:
     db = _load_db()
-    chat_key = str(chat_id)
-    chat_cfg = db.get(chat_key)
-    if not isinstance(chat_cfg, dict):
-        chat_cfg = {}
-        db[chat_key] = chat_cfg
-
-    if key not in chat_cfg and key in _DEFAULTS:
-        chat_cfg[key] = deepcopy(_DEFAULTS[key])
-        _save_db(db)
-
-    return chat_cfg.get(key, deepcopy(_DEFAULTS.get(key)))
+    chat_cfg = db.get(str(chat_id))
+    if isinstance(chat_cfg, dict) and key in chat_cfg:
+        return chat_cfg[key]
+    default = _DEFAULTS.get(key)
+    if isinstance(default, list):
+        return list(default)
+    if isinstance(default, dict):
+        return dict(default)
+    return default
 
 
 def _set_setting(chat_id: int, key: str, value: Any) -> None:
@@ -727,6 +728,14 @@ def _post_guard_permission_lock(chat_id: int) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         _post_guard_permission_locks[chat_id] = lock
+    else:
+        _post_guard_permission_locks.move_to_end(chat_id)
+    if len(_post_guard_permission_locks) > _WELCOME_CACHE_SIZE:
+        for oldest_chat_id in list(_post_guard_permission_locks.keys()):
+            if len(_post_guard_permission_locks) <= _WELCOME_CACHE_SIZE:
+                break
+            if oldest_chat_id != chat_id and not _post_guard_permission_locks[oldest_chat_id].locked():
+                _post_guard_permission_locks.pop(oldest_chat_id, None)
     return lock
 
 
@@ -819,8 +828,7 @@ async def _lock_chat_after_post(message: Message, seconds: int) -> None:
             )
             after_permissions = await _get_chat_permissions(message.bot, chat_id)
             original = _get_setting(chat_id, "PostOriginalPermissions")
-            if not isinstance(original, dict):
-                original = {}
+            original = dict(original) if isinstance(original, dict) else {}
             locked = set(str(item) for item in (_get_setting(chat_id, "PostLockedPermissions") or []))
             for field in _CHAT_PERMISSION_FIELDS:
                 before = getattr(permissions, field, None) if permissions else None
@@ -944,8 +952,9 @@ async def on_new_members(message: Message) -> None:
         elif emoji:
             logger.info("Join reaction skipped: set_message_reaction is not available")
 
-    for user in message.new_chat_members or []:
-        await _welcome_new_member(message.bot, message.chat, user)
+    if not _get_setting(message.chat.id, "Enabled"):
+        for user in message.new_chat_members or []:
+            await _welcome_new_member(message.bot, message.chat, user)
 
     if _get_setting(message.chat.id, "DeleteServiceMessages"):
         try:
@@ -1326,21 +1335,22 @@ async def on_welcome_edit(message: Message) -> None:
 
 @router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))
 async def on_member_join(event: ChatMemberUpdated) -> None:
+    if _get_setting(event.chat.id, "Enabled"):
+        if not await _bot_is_admin(event.bot, event.chat.id):
+            return
+
+        user_id = event.new_chat_member.user.id
+        ban_members = bool(_get_setting(event.chat.id, "BanMembers"))
+
+        banned = await _safe_telegram(lambda: event.chat.ban(user_id))
+        if banned is None:
+            logger.warning("joinly: ban failed chat=%s user=%s", event.chat.id, user_id)
+            return
+        if not ban_members:
+            await _safe_telegram(lambda: event.chat.unban(user_id))
+        return
+
     await _welcome_new_member(event.bot, event.chat, event.new_chat_member.user)
-    if not _get_setting(event.chat.id, "Enabled"):
-        return
-    if not await _bot_is_admin(event.bot, event.chat.id):
-        return
-
-    user_id = event.new_chat_member.user.id
-    ban_members = bool(_get_setting(event.chat.id, "BanMembers"))
-
-    banned = await _safe_telegram(lambda: event.chat.ban(user_id))
-    if banned is None:
-        logger.warning("joinly: ban failed chat=%s user=%s", event.chat.id, user_id)
-        return
-    if not ban_members:
-        await _safe_telegram(lambda: event.chat.unban(user_id))
 
 
 @router.message()

@@ -408,7 +408,11 @@ def _relocate_request_files(entry: Dict[str, Any], subdir: str) -> None:
     payload = entry.get("payload")
     if not isinstance(payload, dict):
         return
-    dest_dir = get_uploads_subdir(subdir)
+    try:
+        dest_dir = get_uploads_subdir(subdir)
+    except OSError:
+        logger.warning("Failed to prepare uploads subdir %s", subdir)
+        return
     for key in ("plugin", "icon"):
         item = payload.get(key)
         if not isinstance(item, dict):

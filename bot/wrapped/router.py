@@ -25,6 +25,7 @@ from .service import (
     render_wrapped_inline_text,
     render_wrapped_receipt_png,
     resolve_wrapped_target,
+    snapshot_wrapped_sources,
 )
 from .texts import wt as t
 
@@ -89,6 +90,8 @@ def _is_wrapped_query(inline_query: InlineQuery) -> bool:
 
 
 def _cache_key(target_id: int, username: Optional[str], mode: str, lang: str, include_mod: bool) -> tuple[str, str, str, bool]:
+    if mode == "global":
+        return ("0", "global", lang, False)
     ident = str(target_id) if target_id else f"@{str(username or '').lstrip('@').lower()}"
     return (ident, mode, lang, include_mod)
 
@@ -155,6 +158,33 @@ async def _ensure_photo_file_id(
         return None
 
 
+async def _get_or_upload_photo_file_id(
+    bot,
+    target_id: int,
+    username: Optional[str],
+    mode: str,
+    lang: str,
+    include_mod: bool,
+    data: dict,
+) -> Optional[str]:
+    key = _cache_key(target_id, username, mode, lang, include_mod)
+    cached = _photo_file_id_cache.get(key)
+    if cached:
+        return cached
+    if not _tech_upload_chat_id():
+        return None
+    png_bytes = await asyncio.to_thread(render_wrapped_receipt_png, data, mode)
+    return await _ensure_photo_file_id(
+        bot,
+        target_id,
+        username,
+        mode,
+        lang,
+        include_mod,
+        png_bytes,
+    )
+
+
 def _wrapped_keyboard(lang: str, mode: str, target_token: str, viewer_id: int, target_id: int) -> InlineKeyboardMarkup:
     switch_mode = "global" if mode == "personal" else "personal"
     switch_text = t("wrapped_btn_global" if mode == "personal" else "wrapped_btn_personal", lang)
@@ -184,25 +214,36 @@ async def _build_receipt_payload(
     lang: str,
     mode: str,
 ):
+    snapshot = snapshot_wrapped_sources()
     target_id, target_username = await asyncio.to_thread(
         resolve_wrapped_target,
         raw_arg,
         viewer_id,
         viewer_username,
+        snapshot,
     )
     include_mod = _can_see_mod_block(viewer_id, target_id)
+    key = _cache_key(
+        0 if mode == "global" else target_id,
+        "" if mode == "global" else target_username,
+        mode,
+        lang,
+        False if mode == "global" else include_mod,
+    )
+    cached_file_id = _photo_file_id_cache.get(key)
     data = await asyncio.to_thread(
         build_wrapped_data,
         target_id,
         target_username,
         lang,
         include_mod,
+        snapshot,
     )
-    png_bytes = await asyncio.to_thread(render_wrapped_receipt_png, data, mode)
+    png_bytes = None if cached_file_id else await asyncio.to_thread(render_wrapped_receipt_png, data, mode)
     caption = render_wrapped_caption(data, mode)
     target_token = str(target_id) if target_id else f"@{str(target_username or '').lstrip('@')}"
     kb = _wrapped_keyboard(lang, mode, target_token, viewer_id, target_id)
-    return data, png_bytes, caption, kb, target_id, target_username, include_mod
+    return data, cached_file_id, png_bytes, caption, kb, target_id, target_username, include_mod
 
 
 @router.message(Command("wrapped"), F.chat.type == "private")
@@ -214,13 +255,20 @@ async def cmd_wrapped(message: Message) -> None:
     raw_arg = ""
     if (message.text or "").strip().lower().startswith("/wrapped"):
         raw_arg = _extract_command_arg(message.text)
-    _, png_bytes, caption, kb, target_id, target_username, include_mod = await _build_receipt_payload(
+    data, cached_file_id, png_bytes, caption, kb, target_id, target_username, include_mod = await _build_receipt_payload(
         message.from_user.id,
         message.from_user.username,
         raw_arg,
         lang,
         "personal",
     )
+    if cached_file_id:
+        try:
+            await message.answer_photo(photo=cached_file_id, caption=caption, reply_markup=kb)
+            return
+        except Exception:
+            _photo_file_id_cache.pop(_cache_key(target_id, target_username, "personal", lang, include_mod), None)
+            png_bytes = await asyncio.to_thread(render_wrapped_receipt_png, data, "personal")
     if png_bytes:
         photo = BufferedInputFile(png_bytes, filename="wrapped_2026.png")
         sent = await message.answer_photo(photo=photo, caption=caption, reply_markup=kb)
@@ -240,33 +288,45 @@ async def cb_wrapped(callback: CallbackQuery) -> None:
     raw_arg = parts[2] if len(parts) > 2 else ""
     mode = "global" if action == "global" else "personal"
     lang = get_lang(callback.from_user.id)
-    _, png_bytes, caption, kb, target_id, target_username, include_mod = await _build_receipt_payload(
+    data, cached_file_id, png_bytes, caption, kb, target_id, target_username, include_mod = await _build_receipt_payload(
         callback.from_user.id,
         callback.from_user.username,
         raw_arg,
         lang,
         mode,
     )
-    if png_bytes:
-        photo = BufferedInputFile(png_bytes, filename=f"wrapped_2026_{mode}.png")
+    media_input = cached_file_id or (BufferedInputFile(png_bytes, filename=f"wrapped_2026_{mode}.png") if png_bytes else None)
+    if media_input is not None:
         try:
             edited = await callback.message.edit_media(
-                media=InputMediaPhoto(media=photo, caption=caption),
+                media=InputMediaPhoto(media=media_input, caption=caption),
                 reply_markup=kb,
             )
-            if isinstance(edited, Message):
+            if not cached_file_id:
                 _remember_photo_id(target_id, target_username, mode, lang, include_mod, edited)
             return
         except Exception:
             logger.debug("Falling back to sending new wrapped photo", exc_info=True)
         await _delete_message(callback.message)
-        sent = await callback.message.answer_photo(photo=photo, caption=caption, reply_markup=kb)
-        _remember_photo_id(target_id, target_username, mode, lang, include_mod, sent)
-    else:
         try:
-            await callback.message.edit_text(caption, reply_markup=kb)
+            sent = await callback.message.answer_photo(photo=media_input, caption=caption, reply_markup=kb)
+            if not cached_file_id:
+                _remember_photo_id(target_id, target_username, mode, lang, include_mod, sent)
+            return
         except Exception:
-            await callback.message.answer(caption, reply_markup=kb)
+            if not cached_file_id:
+                raise
+            _photo_file_id_cache.pop(_cache_key(target_id, target_username, mode, lang, include_mod), None)
+            png_bytes = await asyncio.to_thread(render_wrapped_receipt_png, data, mode)
+            if png_bytes:
+                photo = BufferedInputFile(png_bytes, filename=f"wrapped_2026_{mode}.png")
+                sent = await callback.message.answer_photo(photo=photo, caption=caption, reply_markup=kb)
+                _remember_photo_id(target_id, target_username, mode, lang, include_mod, sent)
+                return
+    try:
+        await callback.message.edit_text(caption, reply_markup=kb)
+    except Exception:
+        await callback.message.answer(caption, reply_markup=kb)
 
 
 @router.inline_query(_is_wrapped_query)
@@ -274,14 +334,23 @@ async def on_wrapped_inline(inline_query: InlineQuery) -> None:
     user = inline_query.from_user
     lang = get_lang(user.id)
     raw_arg = _extract_inline_arg(inline_query.query) or ""
+    snapshot = snapshot_wrapped_sources()
     target_id, target_username = await asyncio.to_thread(
         resolve_wrapped_target,
         raw_arg,
         user.id,
         user.username,
+        snapshot,
     )
     include_mod = _can_see_mod_block(user.id, target_id)
-    data = await asyncio.to_thread(build_wrapped_data, target_id, target_username, lang, include_mod)
+    data = await asyncio.to_thread(
+        build_wrapped_data,
+        target_id,
+        target_username,
+        lang,
+        include_mod,
+        snapshot,
+    )
     bot_username = await _get_bot_username(inline_query.bot)
     cta_kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -294,29 +363,32 @@ async def on_wrapped_inline(inline_query: InlineQuery) -> None:
         ]
     )
 
-    personal_png = await asyncio.to_thread(render_wrapped_receipt_png, data, "personal")
-    personal_file_id = await _ensure_photo_file_id(
+    personal_task = _get_or_upload_photo_file_id(
         inline_query.bot,
         target_id,
         target_username,
         "personal",
         lang,
         include_mod,
-        personal_png,
+        data,
     )
+    if raw_arg:
+        personal_file_id = await personal_task
+        global_file_id = None
+        global_caption = ""
+    else:
+        global_task = _get_or_upload_photo_file_id(
+            inline_query.bot,
+            0,
+            "",
+            "global",
+            lang,
+            False,
+            data,
+        )
+        personal_file_id, global_file_id = await asyncio.gather(personal_task, global_task)
+        global_caption = render_wrapped_caption(data, mode="global")
     personal_caption = render_wrapped_caption(data, mode="personal")
-
-    global_png = await asyncio.to_thread(render_wrapped_receipt_png, data, "global")
-    global_file_id = await _ensure_photo_file_id(
-        inline_query.bot,
-        target_id,
-        target_username,
-        "global",
-        lang,
-        include_mod,
-        global_png,
-    )
-    global_caption = render_wrapped_caption(data, mode="global")
 
     uid_tag = f"{target_id}_{str(target_username or '').lstrip('@')}"
     results = []

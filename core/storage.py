@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import time
 import tempfile
@@ -12,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from core.runtime_config import merge_secrets, persisted_secrets, read_secrets, split_config, write_secrets
+from core.runtime_config import _SECRET_FIELDS, merge_secrets, persisted_secrets, read_secrets, split_config, write_secrets
 import core.storage_layout as _layout
 from core.storage_layout import (
     ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, DATA_DIR, LEGACY_SQLITE_PATH,
@@ -88,6 +89,7 @@ _config_cache_time: float = 0.0
 _config_generation = 0
 _config_persisted_generation = 0
 _config_write_lock = threading.Lock()
+_secrets_cache: Optional[tuple[tuple[str, int, int], Dict[str, Any]]] = None
 
 _data_snapshot_lock = threading.RLock()
 _db_lock = threading.Lock()
@@ -123,12 +125,32 @@ def _config_paths(public):
     return result
 
 
+def _read_secrets_cached() -> Dict[str, Any]:
+    global _secrets_cache
+    path = SECRETS_PATH
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        _secrets_cache = None
+        return {}
+    if stat.S_ISLNK(st.st_mode):
+        _secrets_cache = None
+        return read_secrets(path)
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _secrets_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    data = read_secrets(path)
+    _secrets_cache = (key, data)
+    return data
+
+
 def _prepare_config(conn, source):
     config = read_config(source)
     if not config:
         return
     public, secrets = split_config(config)
-    existing = read_secrets(SECRETS_PATH)
+    existing = _read_secrets_cached()
     merged = merge_secrets(secrets, existing)
     if merged or SECRETS_PATH.exists():
         _write_runtime(merged)
@@ -136,11 +158,13 @@ def _prepare_config(conn, source):
 
 
 def _write_runtime(secrets):
-    if SECRETS_PATH.exists() and read_secrets(SECRETS_PATH) == secrets:
+    global _secrets_cache
+    if SECRETS_PATH.exists() and _read_secrets_cached() == secrets:
         return
     if SECRETS_PATH.parent == DATA_DIR / "private":
         SECRETS_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(SECRETS_PATH.parent, 0o700)
+    _secrets_cache = None
     write_secrets(SECRETS_PATH, secrets)
 
 
@@ -557,10 +581,15 @@ def _write_users_doc(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
 
 
 def _write_users_snapshot(conn: sqlite3.Connection, snapshot: Dict[str, Any]) -> None:
+    rows = snapshot["rows"]
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS kept_users (user_id TEXT PRIMARY KEY)")
     conn.execute("DELETE FROM kept_users")
-    for user_id, language, banned, ban_reason, raw in snapshot["rows"]:
-        conn.execute(
+    if rows:
+        upsert_rows = [
+            (user_id, language, banned, ban_reason, raw.decode() if isinstance(raw, bytes) else raw)
+            for user_id, language, banned, ban_reason, raw in rows
+        ]
+        conn.executemany(
             """
             INSERT INTO users_items (user_id, language, banned, ban_reason, payload)
             VALUES (?, ?, ?, ?, ?)
@@ -570,9 +599,12 @@ def _write_users_snapshot(conn: sqlite3.Connection, snapshot: Dict[str, Any]) ->
             WHERE users_items.payload IS NOT excluded.payload OR users_items.language IS NOT excluded.language
                 OR users_items.banned IS NOT excluded.banned OR users_items.ban_reason IS NOT excluded.ban_reason
             """,
-            (user_id, language, banned, ban_reason, raw.decode()),
+            upsert_rows,
         )
-        conn.execute("INSERT OR IGNORE INTO kept_users (user_id) VALUES (?)", (user_id,))
+        conn.executemany(
+            "INSERT OR IGNORE INTO kept_users (user_id) VALUES (?)",
+            ((row[0],) for row in rows),
+        )
     conn.execute("DELETE FROM users_items WHERE user_id NOT IN (SELECT user_id FROM kept_users)")
     conn.execute("DELETE FROM kept_users")
     _set_meta_json(conn, _meta_key(_DOC_USERS), json.loads(snapshot["meta"]))
@@ -903,7 +935,7 @@ async def _flush_document(doc_key: str) -> None:
                 return
             data = deepcopy(_cache[doc_key])
             await asyncio.to_thread(_write_sqlite_doc_sync, doc_key, data)
-            if _cache.get(doc_key) == data:
+            if _generation.get(doc_key, 0) == generation:
                 _dirty[doc_key] = False
 
 
@@ -955,14 +987,44 @@ def _normalize_config_defaults(data: Dict[str, Any]) -> tuple[Dict[str, Any], bo
     return result, changed
 
 
+def _apply_missing_secrets(data: Dict[str, Any], secrets: Dict[str, Any]) -> None:
+    if "bot_token" not in data and "bot_token" in secrets:
+        data["bot_token"] = secrets["bot_token"]
+    for section, fields in _SECRET_FIELDS.items():
+        values = secrets.get(section, {})
+        if isinstance(values, dict) and values:
+            target = data.get(section)
+            if not isinstance(target, dict):
+                target = data[section] = {}
+            for key in fields:
+                if key in values and key not in target:
+                    target[key] = values[key]
+
+
+def _apply_env_secrets(data: Dict[str, Any]) -> None:
+    if "BOT_TOKEN" in os.environ:
+        data["bot_token"] = os.environ["BOT_TOKEN"]
+    if "TELEGRAM_API_ID" in os.environ or "TELEGRAM_API_HASH" in os.environ:
+        for section in _SECRET_FIELDS:
+            for key, env_key in (("api_id", "TELEGRAM_API_ID"), ("api_hash", "TELEGRAM_API_HASH")):
+                if env_key in os.environ:
+                    target = data.get(section)
+                    if not isinstance(target, dict):
+                        target = data[section] = {}
+                    target[key] = int(os.environ[env_key]) if key == "api_id" else os.environ[env_key]
+
+
 def load_config() -> Dict[str, Any]:
     global _config_cache, _config_cache_time
     now = time.time()
-    if _config_cache is not None and (now - _config_cache_time) < _CONFIG_TTL:
-        with _data_snapshot_lock:
-            _, cached_secrets = split_config(_config_cache)
-            data = merge_secrets(_config_cache, read_secrets(SECRETS_PATH))
-            return merge_secrets(merge_secrets(data, cached_secrets), {}, os.environ)
+    cached = _config_cache
+    if cached is not None and (now - _config_cache_time) < _CONFIG_TTL:
+        data = deepcopy(cached)
+        secrets = _read_secrets_cached()
+        if secrets:
+            _apply_missing_secrets(data, secrets)
+        _apply_env_secrets(data)
+        return data
     _ensure_db()
     with _data_snapshot_lock, closing(_connect()) as conn:
         raw = _get_meta_value(conn, _CONFIG_META_KEY)
@@ -974,14 +1036,16 @@ def load_config() -> Dict[str, Any]:
             raise StorageError("Config format is invalid") from exc
         if not isinstance(data, dict):
             raise StorageError("Config format is invalid")
-        data = merge_secrets(data, read_secrets(SECRETS_PATH))
+        data = merge_secrets(data, _read_secrets_cached())
     data, changed = _normalize_config_defaults(data)
     if changed:
         save_config(data)
     else:
         _config_cache = data
         _config_cache_time = now
-    return merge_secrets(data, {}, os.environ)
+    result = deepcopy(data)
+    _apply_env_secrets(result)
+    return result
 
 
 def _write_config_sync(payload: Dict[str, Any], generation: int) -> None:
@@ -990,7 +1054,7 @@ def _write_config_sync(payload: Dict[str, Any], generation: int) -> None:
         if generation < _config_generation:
             return
         _ensure_db()
-        public, secrets = persisted_secrets(payload, read_secrets(SECRETS_PATH))
+        public, secrets = persisted_secrets(payload, _read_secrets_cached())
         public = _config_paths(public)
         if secrets or SECRETS_PATH.exists():
             _write_runtime(secrets)

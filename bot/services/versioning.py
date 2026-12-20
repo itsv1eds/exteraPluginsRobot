@@ -59,7 +59,7 @@ def is_valid_version(value: object) -> bool:
     return bool(normalize_version(value))
 
 
-DEFAULT_MIN_SUPPORTED_VERSION = "12.1.1"
+DEFAULT_MIN_SUPPORTED_VERSION = "13.1.1"
 
 
 def get_min_supported_version() -> str:

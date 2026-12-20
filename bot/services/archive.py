@@ -83,7 +83,7 @@ class ArchiveHandler(logging.Handler):
         if _sending.get() or record.name == __name__:
             return
         try:
-            archive_log.record_event("log", {
+            archive_log.enqueue_event("log", {
                 "logger": record.name,
                 "level": record.levelname,
                 "message": self.format(record),
@@ -136,12 +136,14 @@ class ArchiveApiMiddleware:
 
     async def _record(self, payload):
         try:
-            await asyncio.to_thread(archive_log.record_event, "telegram.api", payload)
+            archive_log.enqueue_event("telegram.api", payload)
         except Exception:
             logger.exception("event=archive.api_record_failed method=%s", payload["method"])
 
 
 def _seed_history():
+    if archive_log.position(0, "seed_done"):
+        return
     from core.request_store import get_all_requests
     from core.storage import load_stats, load_broadcasts, load_poster
 
@@ -161,6 +163,7 @@ def _seed_history():
                 media.append((item["file_id"], item["type"], None, None, source))
     if media:
         archive_log.record_media(media)
+    archive_log.advance(0, "seed_done", 1)
 
 
 def _request_media_source(entry):
@@ -352,10 +355,18 @@ def _drop_local_media(relative):
 
 
 def _prune_delivered(readable_chat_id, chat_id):
-    upto = archive_log.position(chat_id, "events")
-    if readable_chat_id:
-        upto = min(upto, archive_log.position(readable_chat_id, "readable"))
-    if upto and archive_log.prune_events(upto):
+    changed = False
+    max_upto = None
+    if chat_id:
+        upto = archive_log.position(chat_id, "events")
+        if readable_chat_id:
+            upto = min(upto, archive_log.position(readable_chat_id, "readable"))
+        max_upto = upto
+        if upto and archive_log.prune_events(upto):
+            changed = True
+    if archive_log.purge_old_events(max_upto=max_upto):
+        changed = True
+    if changed:
         archive_log.compact()
 
 
@@ -476,6 +487,7 @@ async def _run(bot):
                 await asyncio.to_thread(_scan_files, seen)
                 next_scan = now + 60
             readable_chat_id, chat_id = channel_ids()
+            configured_chat_id = chat_id
             busy = False
             token = _sending.set(True)
             try:
@@ -501,8 +513,8 @@ async def _run(bot):
                 await asyncio.to_thread(memory.trim)
                 logger.info("event=archive.resources %s", " ".join(f"{key}={value}" for key, value in (await asyncio.to_thread(_resources)).items()))
                 next_resources = now + _resources_interval
-            if chat_id and now >= next_prune:
-                await asyncio.to_thread(_prune_delivered, readable_chat_id, chat_id)
+            if now >= next_prune:
+                await asyncio.to_thread(_prune_delivered, readable_chat_id, configured_chat_id)
                 next_prune = now + 600
             await asyncio.sleep(3 if busy else 5)
         except TelegramRetryAfter as exc:
@@ -540,3 +552,4 @@ async def stop_archive():
     if workers:
         await asyncio.gather(*workers, return_exceptions=True)
     _worker = _readable_worker = None
+    await asyncio.to_thread(archive_log.flush_queue)

@@ -19,7 +19,12 @@ from bot.services.approval import (
 )
 from bot.languages import localized_value
 from bot.services.reason_templates import (
-    TEMPLATE_CONFIG_KEYS, TEMPLATES_LIMIT, load_reason_templates,
+    DUP_FEATURE_SCOPES,
+    DUP_PAGE_SIZE,
+    DUP_QUERY_PROMPTS,
+    TEMPLATE_CONFIG_KEYS, TEMPLATES_LIMIT, catalog_duplicate_choices,
+    combine_template_reasons, duplicate_template_kind, feature_duplicate_choices, is_duplicate_template,
+    load_reason_templates, normalize_duplicate_targets, parse_dup_browse,
     template_kind, template_page, templates_allowed,
 )
 from aiogram import F, Router
@@ -46,6 +51,7 @@ from bot.helpers import ack, answer, blank_and_delete, spawn_background
 from bot.menu_owner import MenuOwnerMiddleware, remember_menu_owner
 from bot.services.audit import add_audit_event, audit_events_count, audit_events_page, recent_audit_events
 from bot.keyboards import (
+    _back,
     admin_schedule_presets_kb,
     admin_actions_kb,
     admin_banned_kb,
@@ -97,7 +103,11 @@ from bot.keyboards import (
     admin_schedule_controls,
     admin_scheduled_post_kb,
     admin_scheduled_posts_list_kb,
+    duplicate_features_page_kb,
+    duplicate_results_kb,
+    duplicate_target_menu_kb,
 )
+from bot.routers.catalog_flow import BOT_USERNAME
 from bot.services.request_context import (
     forum_request_text_and_file as _forum_request_text_and_file,
     render_request_draft as _render_request_draft,
@@ -142,7 +152,8 @@ from core.categories import CATEGORY_KEYS, MAX_CATEGORIES, categories_for, categ
 from bot.states import AdminFlow
 from bot.icons import emoji_html
 from bot.texts import TEXTS, t
-from core.catalog import find_plugin_by_slug, list_published_plugins
+from core.catalog import find_plugin_by_slug, list_published_plugins, search_plugins_ranked
+from core.client_features import list_client_features, search_client_features
 from core.request_store import (
     acquire_request_lock as _acquire_request_lock,
     release_request_lock as _release_request_lock,
@@ -514,18 +525,23 @@ def _review_meta_block(entry: dict, lang: str = "ru") -> str:
     return "\n\n".join(parts)
 
 
-async def _render_scheduled_list(target: CallbackQuery | Message, state: FSMContext, page: int) -> None:
-    lang = _lang_for(target)
-    requests = list(get_requests(status="scheduled"))
-
+def _scheduled_plugin_requests() -> list[dict]:
     filtered: list[dict] = []
-    for r in requests:
+    for r in get_requests(status="scheduled"):
         payload = (r.get("payload") or {}) if isinstance(r, dict) else {}
         if payload.get("submission_type") == "icon" or payload.get("icon"):
             continue
         filtered.append(r)
+    return filtered
+
+
+async def _render_scheduled_list(target: CallbackQuery | Message, state: FSMContext, page: int) -> None:
+    lang = _lang_for(target)
+    filtered = _scheduled_plugin_requests()
 
     if not filtered:
+        await _nav_push(state, "adm:section:plugins")
+        await state.set_state(AdminFlow.menu)
         await answer(target, await _with_notice(state, _tr(target, "admin_scheduled_empty")),
                      admin_plugins_section_kb(lang=lang, role=_admin_menu_role(target)), "admin")
         return
@@ -552,6 +568,7 @@ async def _render_scheduled_list(target: CallbackQuery | Message, state: FSMCont
         items.append((f"{dt_str} — {name}", str(r.get("id"))))
 
     caption = await _with_notice(state, _tr(target, "admin_scheduled_title"))
+    await _nav_push(state, f"adm:scheduled:{page}")
     await state.update_data(scheduled_list_page=page)
     await state.set_state(AdminFlow.menu)
     await answer(target, caption, admin_scheduled_list_kb(items, page, total_pages, back_callback="adm:section:plugins", lang=lang), "admin")
@@ -683,6 +700,8 @@ async def _render_scheduled_posts_list(target: CallbackQuery | Message, state: F
     lang = _lang_for(target)
     items = _cleanup_scheduled_posts()
     if not items:
+        await _nav_push(state, "adm:section:post")
+        await state.set_state(AdminFlow.menu)
         await answer(target, _tr(target, "admin_scheduled_posts_empty"), admin_post_section_kb(lang=lang), "admin")
         return
 
@@ -701,6 +720,7 @@ async def _render_scheduled_posts_list(target: CallbackQuery | Message, state: F
         kb_items.append((_format_scheduled_post_label(it), str(it.get("id"))))
 
     caption = f"{_tr(target, 'admin_scheduled_posts_title')}"
+    await _nav_push(state, f"adm:scheduled_posts:{page}")
     await state.update_data(scheduled_posts_list_page=page)
     await state.set_state(AdminFlow.menu)
     await answer(target, caption, admin_scheduled_posts_list_kb(kb_items, page, total_pages, lang=lang), "admin")
@@ -736,6 +756,10 @@ def _nav_family(token: str) -> str:
         return "adm:audit"
     if token.startswith("adm:modstats:") and not token.startswith("adm:modstats:user:"):
         return "adm:modstats"
+    if token.startswith(("adm:actions:", "adm:reject:", "adm:ban:", "adm:ban_confirm:", "adm:rejtpl_pick:")):
+        return "adm:review_action"
+    if token.startswith(("adm:rejtpl_cfg", "adm:rejtpl_cfgpage:")):
+        return "adm:rejtpl_cfg"
     match = _PAGINATED_TOKEN_RE.match(token or "")
     return match.group(1) if match else token
 
@@ -743,7 +767,6 @@ def _nav_family(token: str) -> str:
 _TRANSIENT_TOKEN_PREFIXES = (
     "adm:reject_comment:", "adm:reject_silent:", "adm:rework:", "adm:msgauthor:",
     "adm:edit:", "adm_edit:edit:", "adm:pack:edit:", "adm:ban_manual",
-    "adm:backup:recipients",
     "adm:broadcast:all", "adm:broadcast:moderation",
 )
 
@@ -763,6 +786,7 @@ _TRANSIENT_ADMIN_STATES = {
     "AdminFlow:entering_post", "AdminFlow:confirming_post", "AdminFlow:scheduling_post",
     "AdminFlow:scheduling_plugin", "AdminFlow:scheduled_post_edit_time",
     "AdminFlow:entering_sync_version", "AdminFlow:entering_sync_catalog", "AdminFlow:entering_erase_id",
+    "AdminFlow:entering_duplicate_query", "AdminFlow:searching_plugin",
 }
 
 
@@ -1358,12 +1382,12 @@ async def _render_queue(cb: CallbackQuery, state: FSMContext, token: str) -> Non
         ]
 
     if not requests:
+        await _nav_push(state, "adm:section:plugins")
+        await state.set_state(AdminFlow.menu)
         if queue_type == "approved":
-            await state.set_state(AdminFlow.menu)
             await answer(cb, await _with_notice(state, _tr(cb, "admin_approved_empty")),
                          admin_plugins_section_kb(lang=lang, role=_admin_menu_role(cb)), "admin")
             return
-        await _nav_push(state, "adm:section:plugins")
         await answer(cb, await _with_notice(state, _plugins_section_text(lang)),
                      admin_plugins_section_kb(lang=lang, role=_admin_menu_role(cb)), "admin")
         return
@@ -1421,6 +1445,7 @@ async def _render_queue(cb: CallbackQuery, state: FSMContext, token: str) -> Non
     else:
         title = _tr(cb, "admin_queue_title_all")
     caption = await _with_notice(state, f"<b>{title}</b>")
+    await _nav_push(state, f"adm:queue:{queue_type}:{page}")
     await state.set_state(AdminFlow.menu)
     await answer(cb, caption, admin_queue_kb(items, page, total_pages, queue_type, lang=lang), "moderation")
 
@@ -1575,6 +1600,8 @@ async def _render_nav_token(cb: CallbackQuery, state: FSMContext, token: str) ->
         await _render_scheduled_list(cb, state, page)
     elif token == "adm:backup":
         await _render_backup(cb, state)
+    elif token == "adm:backup:recipients":
+        await _render_backup_recipients(cb, state)
     elif token == "adm:maint":
         await answer(cb, _tr(cb, "admin_maint_title"), admin_maintenance_kb(lang), "admin")
     elif token.startswith("adm:rejtpl_cfg"):
@@ -1599,9 +1626,7 @@ async def _render_nav_token(cb: CallbackQuery, state: FSMContext, token: str) ->
         parts = token.split(":")
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         await _render_rejected_appeals(cb, state, page)
-    elif token.startswith("adm:actions:"):
-        await _render_review(cb, state, f"adm:review:{token.split(':')[2]}")
-    elif token.startswith("adm:reject:") or token.startswith("adm:ban:") or token.startswith("adm:ban_confirm:"):
+    elif token.startswith(("adm:actions:", "adm:reject:", "adm:ban:", "adm:ban_confirm:", "adm:rejtpl_pick:")):
         await _render_review(cb, state, f"adm:review:{token.split(':')[2]}")
     elif token.startswith("adm:rejreq:"):
         await on_admin_rejected_detail(cb.model_copy(update={"data": token}), state)
@@ -2196,23 +2221,100 @@ async def on_removed_admin_source(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
+async def _show_catalog_editor(target: CallbackQuery | Message, state: FSMContext) -> None:
+    lang = _lang_for(target)
+    data = await state.get_data()
+    payload = data.get("edit_payload", {})
+    draft_text = build_channel_post({"payload": payload})
+    await state.update_data(
+        category_selection=None,
+        edit_field=None,
+        edit_lang=None,
+        edit_lang_prompt=False,
+        confirm_delete_plugin=False,
+        delete_slug=None,
+        delete_reason=None,
+    )
+    await state.set_state(AdminFlow.editing_catalog_plugin)
+    await answer(
+        target,
+        draft_text,
+        draft_edit_kb(
+            "adm_edit",
+            _tr(target, "admin_submit_update"),
+            include_back=True,
+            include_file=True,
+            include_delete=True,
+            lang=lang,
+        ),
+        "profile",
+    )
+
+
 @router.callback_query(F.data == "adm:cancel")
 async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
     if not _ensure_admin(cb):
         await ack(cb, _tr(cb, "admin_denied"), show_alert=True)
         return
 
-    picker = (await state.get_data()).get("category_selection")
+    data = await state.get_data()
+    picker = data.get("category_selection")
     if picker and not await _admin_category_picker_valid(cb, state, picker.get("prefix")):
         return
-    await state.update_data(category_selection=None, edit_field=None)
     current = await state.get_state()
-    if current in _TRANSIENT_ADMIN_STATES:
-        if current == AdminFlow.entering_reject_comment.state:
-            await _discard_pending_reject_media_groups(cb)
-        data = await state.get_data()
+    if data.get("edit_slug") and (
+        current in {
+            AdminFlow.editing_catalog_field.state,
+            AdminFlow.uploading_catalog_file.state,
+            AdminFlow.entering_catalog_delete_reason.state,
+        }
+        or (
+            current == AdminFlow.editing_catalog_plugin.state
+            and (data.get("edit_lang_prompt") or data.get("confirm_delete_plugin"))
+        )
+        or data.get("confirm_delete_plugin")
+    ):
+        await _show_catalog_editor(cb, state)
+        await ack(cb)
+        return
+    if current == AdminFlow.editing_catalog_plugin.state:
+        await state.update_data(
+            edit_slug=None,
+            edit_payload=None,
+            edit_field=None,
+            edit_lang=None,
+            edit_lang_prompt=False,
+            confirm_delete_plugin=False,
+            delete_slug=None,
+            delete_reason=None,
+            category_selection=None,
+        )
         stack = data.get(_NAV_STACK_KEY)
         top = stack[-1] if isinstance(stack, list) and stack else None
+        await _render_nav_token(cb, state, top) if top else await _render_menu(cb, state)
+        await ack(cb)
+        return
+
+    await state.update_data(
+        category_selection=None,
+        edit_field=None,
+        adm_lang_picker_active=False,
+        ban_manual_confirm=False,
+        edit_lang_prompt=False,
+        confirm_delete_plugin=False,
+    )
+    if (
+        current in _TRANSIENT_ADMIN_STATES
+        or data.get("adm_lang_picker_active")
+        or data.get("ban_manual_confirm")
+    ):
+        if current == AdminFlow.entering_reject_comment.state:
+            await _discard_pending_reject_media_groups(cb)
+        stack = list(data.get(_NAV_STACK_KEY) or []) if isinstance(data.get(_NAV_STACK_KEY), list) else []
+        while stack and str(stack[-1]).startswith(("adm:actions:", "adm:reject:", "adm:ban:", "adm:ban_confirm:", "adm:rejtpl_pick:")):
+            stack.pop()
+            await state.update_data(**{_NAV_STACK_KEY: stack})
+        top = stack[-1] if stack else None
         await _render_nav_token(cb, state, top) if top else await _render_menu(cb, state)
         await ack(cb)
         return
@@ -2274,7 +2376,6 @@ async def on_admin_scheduled(cb: CallbackQuery, state: FSMContext) -> None:
     if len(parts) > 2 and parts[2].isdigit():
         page = int(parts[2])
 
-    await _nav_push(state, f"adm:scheduled:{page}")
     await _render_scheduled_list(cb, state, page)
     await ack(cb)
 
@@ -2425,9 +2526,12 @@ async def on_admin_scheduled_unschedule(cb: CallbackQuery, state: FSMContext) ->
 
 @router.callback_query(F.data.startswith("adm:scheduled:up:"))
 async def on_admin_scheduled_up(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
     request_id = cb.data.split(":")[3]
 
-    requests = list(get_requests(status="scheduled"))
+    requests = _scheduled_plugin_requests()
     sortable = [(r, _scheduled_dt_utc(r)) for r in requests]
     sortable.sort(key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
     ids = [str(r.get("id")) for r, _ in sortable]
@@ -2457,14 +2561,17 @@ async def on_admin_scheduled_up(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(_tr(cb, "admin_request_already_handled"), show_alert=True)
         return
     await ack(cb)
-    await on_admin_scheduled_view(cb, state)
+    await _render_scheduled_view(cb, state, request_id)
 
 
 @router.callback_query(F.data.startswith("adm:scheduled:down:"))
 async def on_admin_scheduled_down(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
     request_id = cb.data.split(":")[3]
 
-    requests = list(get_requests(status="scheduled"))
+    requests = _scheduled_plugin_requests()
     sortable = [(r, _scheduled_dt_utc(r)) for r in requests]
     sortable.sort(key=lambda x: x[1] or datetime.max.replace(tzinfo=timezone.utc))
     ids = [str(r.get("id")) for r, _ in sortable]
@@ -2494,11 +2601,14 @@ async def on_admin_scheduled_down(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(_tr(cb, "admin_request_already_handled"), show_alert=True)
         return
     await ack(cb)
-    await on_admin_scheduled_view(cb, state)
+    await _render_scheduled_view(cb, state, request_id)
 
 
 @router.callback_query(F.data.startswith("adm:scheduled:change_time:"))
 async def on_admin_scheduled_change_time(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
     lang = _lang_for(cb)
     request_id = cb.data.split(":")[3]
     entry = get_request_by_id(request_id)
@@ -2549,6 +2659,9 @@ async def on_admin_scheduled_change_time_value(message: Message, state: FSMConte
 
 @router.callback_query(F.data.startswith("adm:scheduled:change_preset:"))
 async def on_admin_scheduled_change_preset(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
     parts = cb.data.split(":")
     if len(parts) < 4:
         await cb.answer(_tr(cb, "not_found"), show_alert=True)
@@ -2586,7 +2699,7 @@ async def on_admin_scheduled_change_preset(cb: CallbackQuery, state: FSMContext)
         return
     await state.set_state(AdminFlow.menu)
     await ack(cb)
-    await on_admin_scheduled_view(cb, state)
+    await _render_scheduled_view(cb, state, request_id)
 
 @router.callback_query(F.data.startswith("adm:select_plugin:"))
 @router.callback_query(F.data.startswith("adm:link_select:"))
@@ -3335,7 +3448,6 @@ async def on_admin_scheduled_posts(cb: CallbackQuery, state: FSMContext) -> None
     if len(parts) > 2 and parts[2].isdigit():
         page = int(parts[2])
 
-    await _nav_push(state, f"adm:scheduled_posts:{page}")
     await _render_scheduled_posts_list(cb, state, page)
     await ack(cb)
 
@@ -4439,7 +4551,6 @@ async def on_admin_queue(cb: CallbackQuery, state: FSMContext) -> None:
             return
     page = int(parts[3]) if len(parts) > 3 else 0
 
-    await _nav_push(state, f"adm:queue:{queue_type}:{page}")
     await _render_queue(cb, state, f"adm:queue:{queue_type}:{page}")
     await ack(cb)
 
@@ -4525,6 +4636,7 @@ async def on_admin_ban_manual(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
         return
     await _nav_push(state, "adm:ban_manual")
+    await state.update_data(ban_manual_confirm=False)
     await state.set_state(AdminFlow.entering_ban_user)
     await answer(cb, _tr(cb, "admin_ban_manual_prompt"), admin_cancel_kb(_lang_for(cb)), "admin")
     await ack(cb)
@@ -4543,6 +4655,7 @@ async def on_admin_ban_manual_input(message: Message, state: FSMContext) -> None
         await message.answer(_tr(message, "admin_ban_manual_is_admin"))
         return
     await state.set_state(AdminFlow.menu)
+    await state.update_data(ban_manual_confirm=True)
     await answer(message, _tr(message, "admin_ban_manual_confirm", user_id=user_id),
                  admin_confirm_ban_user_kb(user_id, lang=lang), "admin")
 
@@ -4566,6 +4679,7 @@ async def on_admin_ban_uid(cb: CallbackQuery, state: FSMContext) -> None:
     )
     extra = (f"\n\nУдалено плагинов/иконок: {removed_count}" if removed_count
              else "\n\nПлагины оставлены в канале." if not delete_plugins else "")
+    await state.update_data(ban_manual_confirm=False)
     await _reset_menu_navigation(state)
     await answer(
         cb,
@@ -4776,27 +4890,15 @@ async def on_admin_edit_select(cb: CallbackQuery, state: FSMContext) -> None:
         **category_fields(plugin),
     }
 
-    draft_text = build_channel_post({"payload": edit_payload})
     await state.update_data(
         edit_slug=slug,
         edit_payload=edit_payload,
         **category_fields(edit_payload),
         category_selection=None,
+        edit_lang_prompt=False,
+        confirm_delete_plugin=False,
     )
-    await state.set_state(AdminFlow.editing_catalog_plugin)
-    await answer(
-        cb,
-        draft_text,
-        draft_edit_kb(
-            "adm_edit",
-            _tr(cb, "admin_submit_update"),
-            include_back=True,
-            include_file=True,
-            include_delete=True,
-            lang=lang,
-        ),
-        "profile",
-    )
+    await _show_catalog_editor(cb, state)
     await ack(cb)
 
 
@@ -4815,7 +4917,7 @@ async def on_admin_catalog_delete(cb: CallbackQuery, state: FSMContext) -> None:
 
     plugin_entry = find_plugin_by_slug(slug) or {}
     await state.set_state(AdminFlow.entering_catalog_delete_reason)
-    await state.update_data(delete_slug=slug, delete_reason="")
+    await state.update_data(delete_slug=slug, delete_reason="", confirm_delete_plugin=False)
     await answer(
         cb,
         _tr(cb, "admin_delete_ask_reason", name=plain_html(plugin_display_name(plugin_entry))),
@@ -4845,8 +4947,8 @@ async def on_admin_catalog_delete_reason(message: Message, state: FSMContext) ->
         return
 
     plugin_entry = find_plugin_by_slug(slug) or {}
-    await state.update_data(delete_reason=reason)
-    await state.set_state(AdminFlow.menu)
+    await state.update_data(delete_reason=reason, confirm_delete_plugin=True)
+    await state.set_state(AdminFlow.editing_catalog_plugin)
     await answer(
         message,
         _tr(
@@ -4896,6 +4998,17 @@ async def on_admin_catalog_delete_confirm(cb: CallbackQuery, state: FSMContext) 
     add_audit_event("moderation.plugin_deleted", actor_id=_actor_id(cb), actor=_admin_actor_label(cb),
                     details={"item": slug, "reason": delete_reason})
     spawn_background(notify_plugin_authors_removed(cb.bot, removed, delete_reason))
+    await state.update_data(
+        edit_slug=None,
+        edit_payload=None,
+        edit_field=None,
+        edit_lang=None,
+        edit_lang_prompt=False,
+        confirm_delete_plugin=False,
+        delete_slug=None,
+        delete_reason=None,
+        category_selection=None,
+    )
     await state.set_state(AdminFlow.menu)
     await _reset_menu_navigation(state)
     await answer(cb, _tr(cb, "admin_title"), admin_menu_kb(_admin_menu_role(cb), lang=lang), "admin")
@@ -5056,7 +5169,7 @@ async def _render_publish_editor(target: CallbackQuery | Message, state: FSMCont
     lang = _lang_for(target)
     payload = entry.get("payload") or {}
     await state.set_state(AdminFlow.reviewing)
-    await state.update_data(current_request=entry["id"])
+    await state.update_data(current_request=entry["id"], adm_lang_picker_active=False)
     text = f"{_render_request_draft(entry, lang=lang)}\n\n{_review_meta_block(entry, lang=lang)}"
     if payload.get("submission_type") == "icon" or payload.get("icon"):
         kb = admin_cancel_kb(lang)
@@ -5144,7 +5257,7 @@ async def on_admin_draft_edit(cb: CallbackQuery, state: FSMContext) -> None:
         return
 
     if field in {"description", "usage"}:
-        await state.update_data(edit_field=field)
+        await state.update_data(edit_field=field, adm_lang_picker_active=True)
         await answer(cb, _tr(cb, "admin_choose_language"), draft_lang_kb("adm", field, lang=lang), None)
         await ack(cb)
         return
@@ -5212,7 +5325,7 @@ async def on_admin_catalog_edit(cb: CallbackQuery, state: FSMContext) -> None:
         await ack(cb)
         return
     if field in {"description", "usage"}:
-        await state.update_data(edit_field=field)
+        await state.update_data(edit_field=field, edit_lang_prompt=True)
         await answer(cb, _tr(cb, "admin_choose_language"), draft_lang_kb("adm_edit", field, lang=lang), None)
         await ack(cb)
         return
@@ -5247,7 +5360,7 @@ async def on_admin_catalog_edit(cb: CallbackQuery, state: FSMContext) -> None:
 async def on_admin_catalog_language(cb: CallbackQuery, state: FSMContext) -> None:
     lang = _lang_for(cb)
     _, _, field, lang_choice = cb.data.split(":")
-    await state.update_data(edit_field=field, edit_lang=lang_choice)
+    await state.update_data(edit_field=field, edit_lang=lang_choice, edit_lang_prompt=False)
     await state.set_state(AdminFlow.editing_catalog_field)
 
     prompt = _tr(cb, "admin_prompt_enter_text_ru") if lang_choice == "ru" else _tr(cb, "admin_prompt_enter_text_en")
@@ -5257,48 +5370,27 @@ async def on_admin_catalog_language(cb: CallbackQuery, state: FSMContext) -> Non
 
 @router.callback_query(F.data.startswith("adm_edit:cat:"))
 async def on_admin_catalog_category(cb: CallbackQuery, state: FSMContext) -> None:
-    lang = _lang_for(cb)
     if not await _choose_admin_categories(cb, state, "adm_edit"):
         return
 
-    data = await state.get_data()
-    payload = data.get("edit_payload", {})
-    draft_text = build_channel_post({"payload": payload})
-    await state.set_state(AdminFlow.editing_catalog_plugin)
-    await answer(
-        cb,
-        draft_text,
-        draft_edit_kb("adm_edit", _tr(cb, "admin_submit_update"), include_back=True, include_file=True, lang=lang),
-        "profile",
-    )
+    await _show_catalog_editor(cb, state)
     await ack(cb)
 
 
 @router.callback_query(F.data == "adm_edit:back")
 async def on_admin_catalog_back(cb: CallbackQuery, state: FSMContext) -> None:
-    lang = _lang_for(cb)
     if not _ensure_admin_role(cb, "plugins"):
         await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
         return
     data = await state.get_data()
     if data.get("category_selection") and not await _admin_category_picker_valid(cb, state, "adm_edit"):
         return
-    await state.update_data(category_selection=None, edit_field=None)
-    payload = data.get("edit_payload", {})
-    draft_text = build_channel_post({"payload": payload})
-    await state.set_state(AdminFlow.editing_catalog_plugin)
-    await answer(
-        cb,
-        draft_text,
-        draft_edit_kb("adm_edit", _tr(cb, "admin_submit_update"), include_back=True, include_file=True, lang=lang),
-        "profile",
-    )
+    await _show_catalog_editor(cb, state)
     await ack(cb)
 
 
 @router.message(AdminFlow.editing_catalog_field)
 async def on_admin_catalog_field_value(message: Message, state: FSMContext) -> None:
-    lang = _lang_for(message)
     if not _ensure_admin_role(message, "plugins"):
         return
     text_html = telegram_html(message.html_text or message.text or "")
@@ -5331,21 +5423,12 @@ async def on_admin_catalog_field_value(message: Message, state: FSMContext) -> N
         plugin["has_ui_settings"] = text_plain.lower() in {"да", "yes", "1", "true"}
 
     payload["plugin"] = plugin
-    await state.update_data(edit_payload=payload, edit_field=None, edit_lang=None)
-    await state.set_state(AdminFlow.editing_catalog_plugin)
-
-    draft_text = build_channel_post({"payload": payload})
-    await answer(
-        message,
-        draft_text,
-        draft_edit_kb("adm_edit", _tr(message, "admin_submit_update"), include_back=True, include_file=True, lang=lang),
-        "profile",
-    )
+    await state.update_data(edit_payload=payload)
+    await _show_catalog_editor(message, state)
 
 
 @router.message(AdminFlow.uploading_catalog_file, F.document)
 async def on_admin_catalog_file(message: Message, state: FSMContext) -> None:
-    lang = _lang_for(message)
     if not _ensure_admin_role(message, "plugins"):
         return
 
@@ -5366,15 +5449,8 @@ async def on_admin_catalog_file(message: Message, state: FSMContext) -> None:
     fields = category_fields(categories_for(payload) or categories_for(plugin_dict))
     plugin_dict["categories"] = fields["category_keys"]
     payload.update(fields, plugin=plugin_dict)
-    await state.update_data(edit_payload=payload, **fields, category_selection=None)
-    await state.set_state(AdminFlow.editing_catalog_plugin)
-
-    draft_text = build_channel_post({"payload": payload})
-    await answer(
-        message,
-        draft_text,
-        draft_edit_kb("adm_edit", _tr(message, "admin_submit_update"), include_back=True, include_file=True, lang=lang),
-    )
+    await state.update_data(edit_payload=payload, **fields)
+    await _show_catalog_editor(message, state)
 
 
 @router.message(AdminFlow.uploading_catalog_file)
@@ -5433,6 +5509,17 @@ async def on_admin_catalog_submit(cb: CallbackQuery, state: FSMContext) -> None:
     update_catalog_entry(slug, entry, message_id)
     from core.storage import flush_documents
     await flush_documents("plugins")
+    await state.update_data(
+        edit_slug=None,
+        edit_payload=None,
+        edit_field=None,
+        edit_lang=None,
+        edit_lang_prompt=False,
+        confirm_delete_plugin=False,
+        delete_slug=None,
+        delete_reason=None,
+        category_selection=None,
+    )
     await state.set_state(AdminFlow.menu)
     await _reset_menu_navigation(state)
     await answer(cb, _tr(cb, "admin_title"), admin_menu_kb(_admin_menu_role(cb), lang=lang), "admin")
@@ -5446,7 +5533,7 @@ async def on_admin_draft_language(cb: CallbackQuery, state: FSMContext) -> None:
         await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
         return
     _, _, field, lang_choice = cb.data.split(":")
-    await state.update_data(edit_field=field, edit_lang=lang_choice)
+    await state.update_data(edit_field=field, edit_lang=lang_choice, adm_lang_picker_active=False)
     await state.set_state(AdminFlow.editing_draft_field)
 
     prompt = _tr(cb, "admin_prompt_enter_text_ru") if lang_choice == "ru" else _tr(cb, "admin_prompt_enter_text_en")
@@ -6011,7 +6098,7 @@ async def on_admin_reject_silent(cb: CallbackQuery, state: FSMContext) -> None:
         return
     request_id = cb.data.split(":")[2]
     entry = get_request_by_id(request_id)
-    if entry and not templates_allowed(entry):
+    if entry and (not templates_allowed(entry) or bool((entry.get("payload") or {}).get("is_appeal"))):
         await cb.answer(_tr(cb, "reason_templates_forbidden"), show_alert=True)
         return
     if entry:
@@ -6192,12 +6279,12 @@ async def on_admin_rejtpl_del(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
-async def _template_request(cb: CallbackQuery) -> dict | None:
+async def _template_request(cb: CallbackQuery, request_token: str | None = None) -> dict | None:
     if not _is_super_admin(cb):
         await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
         return None
-    request_id = (cb.data or "").split(":")[2]
-    entry = get_request_by_callback_token(request_id)
+    token = request_token if request_token is not None else (cb.data or "").split(":")[2]
+    entry = get_request_by_callback_token(token)
     if not entry:
         await cb.answer(_tr(cb, "admin_request_not_found"), show_alert=True)
         return None
@@ -6220,25 +6307,135 @@ def _selected_templates(data: dict, request_id: str, count: int) -> list[int]:
                               if isinstance(i, int) and 0 <= i < count))
 
 
-async def _check_template_snapshot(cb: CallbackQuery, state: FSMContext, entry: dict, data: dict) -> bool:
+def _admin_request_token(request_id: str, fallback: str = "") -> str:
+    try:
+        from bot import keyboards
+
+        return keyboards.request_callback_token(request_id)
+    except Exception:
+        try:
+            return request_callback_token(request_id)
+        except Exception:
+            return fallback or request_id
+
+
+def _clear_reject_tpl_state_fields(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "reject_tpl_sel": [],
+        "reject_tpl_options": None,
+        "reject_tpl_request_id": None,
+        "reject_tpl_dup_targets": {},
+        "reject_tpl_dup_idx": None,
+        "reject_tpl_dup_choices": [],
+        "reject_tpl_dup_mode": None,
+        "reject_tpl_dup_view": None,
+        "reject_tpl_dup_query": None,
+        "reject_tpl_dup_scope": None,
+        "reject_tpl_dup_page": 0,
+        "reject_tpl_dup_total": 0,
+        "reject_tpl_dup_total_pages": 1,
+        "reject_tpl_dup_search_mode": None,
+    }
+    fields.update(overrides)
+    return fields
+
+
+async def _check_template_snapshot(
+    target: CallbackQuery | Message, state: FSMContext, entry: dict, data: dict,
+) -> bool:
     kind = "update_reject" if entry.get("type") == "update" else "reject"
     if data.get("reject_tpl_request_id") == str(entry["id"]) and data.get("reject_tpl_options") == _load_templates(kind):
         return True
-    await state.update_data(reject_tpl_sel=[], reject_tpl_options=None, reject_tpl_request_id=None)
-    await cb.answer(_tr(cb, "reason_templates_changed"), show_alert=True)
+    await state.update_data(**_clear_reject_tpl_state_fields())
+    if isinstance(target, CallbackQuery):
+        await target.answer(_tr(target, "reason_templates_changed"), show_alert=True)
+    else:
+        await target.answer(_tr(target, "reason_templates_changed"))
     return False
 
 
-async def _render_rejection_templates(cb: CallbackQuery, state: FSMContext, entry: dict, page: int = 0) -> None:
-    lang = _lang_for(cb)
+def _admin_dup_targets_for(dup_targets: dict | None, idx: int | None) -> list[str]:
+    if not isinstance(dup_targets, dict) or idx is None:
+        return []
+    raw = dup_targets.get(str(idx))
+    if raw is None:
+        raw = dup_targets.get(idx)
+    return normalize_duplicate_targets(raw)
+
+
+def _admin_dup_kind_for(templates: list[str], dup_idx: int | None) -> str:
+    if dup_idx is not None and 0 <= dup_idx < len(templates):
+        return duplicate_template_kind(templates[dup_idx]) or "both"
+    return "both"
+
+
+def _admin_dup_title_key(kind: str) -> str:
+    if kind == "plugin":
+        return "dup_picker_title_plugin"
+    if kind == "feature":
+        return "dup_picker_title_feature"
+    return "dup_picker_title"
+
+
+def _admin_format_targets_inline(targets: list[str]) -> str:
+    return ", ".join(telegram_html(item) for item in targets)
+
+
+async def _render_admin_duplicate_menu(
+    target: CallbackQuery | Message, state: FSMContext, entry: dict, lang: str, fallback: str = "",
+) -> None:
+    request_id = str(entry["id"])
+    token = _admin_request_token(request_id, fallback)
+    owner_id = target.from_user.id if target.from_user else 0
+    data = await state.get_data()
+    dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+    tpl_kind = "update_reject" if entry.get("type") == "update" else "reject"
+    templates = _load_templates(tpl_kind, lang)
+    dup_kind = _admin_dup_kind_for(templates, dup_idx)
+    targets = _admin_dup_targets_for(data.get("reject_tpl_dup_targets"), dup_idx)
+    text = t(_admin_dup_title_key(dup_kind), lang)
+    if targets:
+        text += "\n\n" + t("dup_current_target", lang, target=_admin_format_targets_inline(targets))
+    await state.set_state(AdminFlow.menu)
+    await state.update_data(reject_tpl_dup_mode=None, reject_tpl_dup_view="menu")
+    await answer(
+        target,
+        text,
+        duplicate_target_menu_kb(owner_id, token, lang=lang, prefix="adm:d", kind=dup_kind, selected_count=len(targets)),
+        "admin",
+    )
+
+
+def _resolve_admin_duplicate_index(data: dict, entry: dict, lang: str) -> int | None:
+    request_id = str(entry["id"])
+    kind = "update_reject" if entry.get("type") == "update" else "reject"
+    templates = _load_templates(kind, lang)
+    dup_idx = data.get("reject_tpl_dup_idx")
+    if isinstance(dup_idx, int) and not isinstance(dup_idx, bool) and 0 <= dup_idx < len(templates):
+        return dup_idx
+    selected = _selected_templates(data, request_id, len(templates))
+    dup_targets = data.get("reject_tpl_dup_targets") if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+    return next(
+        (idx for idx in selected if is_duplicate_template(templates[idx]) and not _admin_dup_targets_for(dup_targets, idx)),
+        None,
+    )
+
+
+async def _render_rejection_templates(
+    target: CallbackQuery | Message, state: FSMContext, entry: dict, page: int = 0,
+) -> None:
+    lang = _lang_for(target)
     request_id = str(entry["id"])
     kind = "update_reject" if entry.get("type") == "update" else "reject"
     templates = _load_templates(kind, lang)
     if not templates:
-        await cb.answer(_tr(cb, "admin_rejtpl_empty"), show_alert=True)
+        if isinstance(target, CallbackQuery):
+            await target.answer(_tr(target, "admin_rejtpl_empty"), show_alert=True)
+        else:
+            await target.answer(_tr(target, "admin_rejtpl_empty"))
         return
     data = await state.get_data()
-    if not await _check_template_snapshot(cb, state, entry, data):
+    if not await _check_template_snapshot(target, state, entry, data):
         return
     selected = _selected_templates(data, request_id, len(templates))
     body, _, page, total = template_page(templates, page)
@@ -6246,8 +6443,16 @@ async def _render_rejection_templates(cb: CallbackQuery, state: FSMContext, entr
     text += "\n\n" + t("reason_templates_page", lang, page=page + 1, total=total)
     if selected:
         text += "\n" + t("reason_templates_selected", lang, numbers=", ".join(str(i + 1) for i in selected))
-    await state.update_data(reject_tpl_page=page)
-    await answer(cb, text, admin_reject_templates_kb(request_id, templates, selected, lang=lang, page=page), "admin")
+    dup_targets = data.get("reject_tpl_dup_targets") if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+    target_lines = [
+        t("dup_current_target", lang, target=_admin_format_targets_inline(targets))
+        for index in selected
+        if (targets := _admin_dup_targets_for(dup_targets, index))
+    ]
+    if target_lines:
+        text += "\n" + "\n".join(target_lines)
+    await state.update_data(reject_tpl_page=page, reject_tpl_dup_mode=None)
+    await answer(target, text, admin_reject_templates_kb(request_id, templates, selected, lang=lang, page=page), "admin")
 
 
 @router.callback_query(F.data.startswith("adm:rejtpl_pick:"))
@@ -6256,8 +6461,14 @@ async def on_admin_rejtpl_pick(cb: CallbackQuery, state: FSMContext) -> None:
     if not entry:
         return
     kind = "update_reject" if entry.get("type") == "update" else "reject"
-    await state.update_data(reject_tpl_request_id=str(entry["id"]), reject_tpl_sel=[], reject_tpl_page=0,
-                            reject_tpl_options=_load_templates(kind))
+    await state.update_data(
+        **_clear_reject_tpl_state_fields(
+            reject_tpl_request_id=str(entry["id"]),
+            reject_tpl_page=0,
+            reject_tpl_options=_load_templates(kind),
+        )
+    )
+    await _nav_push(state, f"adm:rejtpl_pick:{entry['id']}")
     await _render_rejection_templates(cb, state, entry)
     await ack(cb)
 
@@ -6276,10 +6487,11 @@ async def on_admin_rejtpl_toggle(cb: CallbackQuery, state: FSMContext) -> None:
     entry = await _template_request(cb)
     if not entry:
         return
+    lang = _lang_for(cb)
     request_id = str(entry["id"])
     idx = int((cb.data or "").split(":")[3])
     kind = "update_reject" if entry.get("type") == "update" else "reject"
-    templates = _load_templates(kind, _lang_for(cb))
+    templates = _load_templates(kind, lang)
     if not 0 <= idx < len(templates):
         await cb.answer(_tr(cb, "vote_expired"), show_alert=True)
         return
@@ -6287,11 +6499,36 @@ async def on_admin_rejtpl_toggle(cb: CallbackQuery, state: FSMContext) -> None:
     if not await _check_template_snapshot(cb, state, entry, data):
         return
     selected = _selected_templates(data, request_id, len(templates))
+    dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+    dup_idx = data.get("reject_tpl_dup_idx")
     if idx in selected:
         selected.remove(idx)
+        dup_targets.pop(str(idx), None)
+        if dup_idx == idx:
+            dup_idx = None
+        await state.update_data(
+            reject_tpl_request_id=request_id,
+            reject_tpl_sel=selected,
+            reject_tpl_dup_targets=dup_targets,
+            reject_tpl_dup_idx=dup_idx,
+        )
     else:
         selected.append(idx)
-    await state.update_data(reject_tpl_request_id=request_id, reject_tpl_sel=selected)
+        if is_duplicate_template(templates[idx]) and not _admin_dup_targets_for(dup_targets, idx):
+            await state.update_data(
+                reject_tpl_request_id=request_id,
+                reject_tpl_sel=selected,
+                reject_tpl_dup_targets=dup_targets,
+                reject_tpl_dup_idx=idx,
+            )
+            await _render_admin_duplicate_menu(cb, state, entry, lang)
+            await ack(cb)
+            return
+        await state.update_data(
+            reject_tpl_request_id=request_id,
+            reject_tpl_sel=selected,
+            reject_tpl_dup_targets=dup_targets,
+        )
     await _render_rejection_templates(cb, state, entry, data.get("reject_tpl_page", 0))
     await ack(cb)
 
@@ -6313,14 +6550,368 @@ async def on_admin_rejtpl_go(cb: CallbackQuery, state: FSMContext) -> None:
     if not selected:
         await cb.answer(_tr(cb, "admin_rejtpl_empty"), show_alert=True)
         return
-    comment = "\n".join(f"{pos + 1}. {plain_html(templates[i])}" for pos, i in enumerate(selected))
+    dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+    missing_idx = next(
+        (idx for idx in selected if is_duplicate_template(templates[idx]) and not _admin_dup_targets_for(dup_targets, idx)),
+        None,
+    )
+    if missing_idx is not None:
+        await state.update_data(reject_tpl_dup_idx=missing_idx)
+        await _render_admin_duplicate_menu(cb, state, entry, lang)
+        await cb.answer(t("dup_target_required", lang), show_alert=True)
+        return
+    comment = combine_template_reasons(templates, selected, duplicate_targets=dup_targets)
     await _finalize_rejection(
         cb.bot, cb, entry, request_id, comment,
         show_votes=bool(data.get("reject_show_votes")),
     )
-    await state.update_data(reject_tpl_sel=[], reject_tpl_options=None, reject_tpl_request_id=None)
+    await state.update_data(**_clear_reject_tpl_state_fields())
     await _finish_decision(cb, state, _tr(cb, "admin_rejected_done"))
     await ack(cb)
+
+
+@router.callback_query(F.data.startswith("adm:d:"))
+async def on_admin_duplicate_action(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    raw_parts = (cb.data or "").split(":")
+    if len(raw_parts) < 5:
+        await cb.answer()
+        return
+    parts = raw_parts[1:]
+    action = parts[1]
+    lang = _lang_for(cb)
+
+    if action == "f":
+        parsed = parse_dup_browse(parts, get_request_by_callback_token)
+        if not parsed:
+            await cb.answer()
+            return
+        scope, page, owner_id, request_token = parsed
+        entry = await _template_request(cb, request_token)
+        if not entry:
+            return
+        data = await state.get_data()
+        if not await _check_template_snapshot(cb, state, entry, data):
+            return
+        request_id = str(entry["id"])
+        tpl_kind = "update_reject" if entry.get("type") == "update" else "reject"
+        templates = _load_templates(tpl_kind, lang)
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        if _admin_dup_kind_for(templates, dup_idx) not in {"feature", "both"}:
+            await _render_admin_duplicate_menu(cb, state, entry, lang, request_token)
+            await ack(cb)
+            return
+        client, hidden_only, section_key = DUP_FEATURE_SCOPES[scope]
+        page = max(0, page)
+        items, total = list_client_features(
+            client=client, hidden_only=hidden_only, offset=page * DUP_PAGE_SIZE, limit=DUP_PAGE_SIZE,
+        )
+        total_pages = max(1, (total + DUP_PAGE_SIZE - 1) // DUP_PAGE_SIZE)
+        if page >= total_pages and total > 0:
+            page = total_pages - 1
+            items, total = list_client_features(
+                client=client, hidden_only=hidden_only, offset=page * DUP_PAGE_SIZE, limit=DUP_PAGE_SIZE,
+            )
+        choices = feature_duplicate_choices(items, lang)
+        targets = _admin_dup_targets_for(data.get("reject_tpl_dup_targets"), dup_idx)
+        selected_indices = {i for i, (_, target_html) in enumerate(choices) if str(target_html).strip() in targets}
+        token = _admin_request_token(request_id, request_token)
+        target_owner = cb.from_user.id if cb.from_user else owner_id
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(
+            reject_tpl_dup_choices=choices,
+            reject_tpl_dup_mode=None,
+            reject_tpl_dup_view="browse",
+            reject_tpl_dup_scope=scope,
+            reject_tpl_dup_page=page,
+            reject_tpl_dup_total=total,
+            reject_tpl_dup_total_pages=total_pages,
+        )
+        await answer(
+            cb,
+            t("dup_browse_title", lang, section=t(section_key, lang), count=total),
+            duplicate_features_page_kb(
+                [label for label, _ in choices],
+                page, total_pages, scope, target_owner, token, lang=lang, prefix="adm:d",
+                selected_indices=selected_indices, selected_count=len(targets),
+            ),
+            "admin",
+        )
+        await ack(cb)
+        return
+
+    if action == "pick":
+        if len(parts) < 5:
+            await cb.answer()
+            return
+        try:
+            idx = int(parts[2])
+            owner_id = int(parts[3])
+        except ValueError:
+            await cb.answer()
+            return
+        request_token = ":".join(parts[4:])
+        entry = await _template_request(cb, request_token)
+        if not entry:
+            return
+        data = await state.get_data()
+        if not await _check_template_snapshot(cb, state, entry, data):
+            return
+        choices = data.get("reject_tpl_dup_choices") if isinstance(data.get("reject_tpl_dup_choices"), list) else []
+        if not 0 <= idx < len(choices):
+            await cb.answer(_tr(cb, "vote_expired"), show_alert=True)
+            return
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        if dup_idx is None:
+            await cb.answer(_tr(cb, "vote_expired"), show_alert=True)
+            return
+        target_html = str(choices[idx][1]).strip()
+        dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+        targets = _admin_dup_targets_for(dup_targets, dup_idx)
+        if target_html in targets:
+            targets = [item for item in targets if item != target_html]
+            feedback_key = "dup_target_removed"
+        else:
+            targets.append(target_html)
+            feedback_key = "dup_target_selected"
+        if targets:
+            dup_targets[str(dup_idx)] = targets
+        else:
+            dup_targets.pop(str(dup_idx), None)
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(
+            reject_tpl_dup_targets=dup_targets,
+            reject_tpl_dup_idx=dup_idx,
+            reject_tpl_dup_mode=None,
+        )
+        selected_indices = {i for i, (_, item_html) in enumerate(choices) if str(item_html).strip() in targets}
+        request_id = str(entry["id"])
+        token = _admin_request_token(request_id, request_token)
+        target_owner = cb.from_user.id if cb.from_user else owner_id
+        dup_view = data.get("reject_tpl_dup_view")
+        if dup_view == "browse" and data.get("reject_tpl_dup_scope") in DUP_FEATURE_SCOPES:
+            scope = str(data["reject_tpl_dup_scope"])
+            page = int(data.get("reject_tpl_dup_page") or 0)
+            total = int(data.get("reject_tpl_dup_total") or len(choices))
+            total_pages = int(data.get("reject_tpl_dup_total_pages") or 1)
+            _, _, section_key = DUP_FEATURE_SCOPES[scope]
+            await answer(
+                cb,
+                t("dup_browse_title", lang, section=t(section_key, lang), count=total),
+                duplicate_features_page_kb(
+                    [label for label, _ in choices],
+                    page, total_pages, scope, target_owner, token, lang=lang, prefix="adm:d",
+                    selected_indices=selected_indices, selected_count=len(targets),
+                ),
+                "admin",
+            )
+        elif dup_view == "results":
+            search_mode = data.get("reject_tpl_dup_search_mode") or "catalog"
+            search_cb = f"adm:d:fs:{target_owner}:{token}" if search_mode == "feature" else f"adm:d:cat:{target_owner}:{token}"
+            await answer(
+                cb,
+                t("dup_search_results", lang, count=len(choices)),
+                duplicate_results_kb(
+                    [label for label, _ in choices],
+                    target_owner, token, search_cb, lang=lang, prefix="adm:d",
+                    selected_indices=selected_indices, selected_count=len(targets),
+                ),
+                "admin",
+            )
+        else:
+            await _render_admin_duplicate_menu(cb, state, entry, lang, request_token)
+        await ack(cb, t(feedback_key, lang))
+        return
+
+    try:
+        int(parts[2])
+    except ValueError:
+        await cb.answer()
+        return
+    request_token = ":".join(parts[3:])
+    entry = await _template_request(cb, request_token)
+    if not entry:
+        return
+    data = await state.get_data()
+    if not await _check_template_snapshot(cb, state, entry, data):
+        return
+    request_id = str(entry["id"])
+
+    if action == "menu":
+        await _render_admin_duplicate_menu(cb, state, entry, lang, request_token)
+        await ack(cb)
+        return
+
+    if action == "clr":
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        if dup_idx is not None:
+            dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+            dup_targets.pop(str(dup_idx), None)
+            await state.update_data(reject_tpl_dup_targets=dup_targets, reject_tpl_dup_idx=dup_idx)
+        await _render_admin_duplicate_menu(cb, state, entry, lang, request_token)
+        await ack(cb, t("dup_target_removed", lang))
+        return
+
+    if action == "done":
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(
+            reject_tpl_dup_idx=None,
+            reject_tpl_dup_choices=[],
+            reject_tpl_dup_mode=None,
+            reject_tpl_dup_view=None,
+        )
+        await _render_rejection_templates(cb, state, entry, data.get("reject_tpl_page", 0))
+        await ack(cb)
+        return
+
+    if action == "back":
+        tpl_kind = "update_reject" if entry.get("type") == "update" else "reject"
+        templates = _load_templates(tpl_kind, lang)
+        selected = _selected_templates(data, request_id, len(templates))
+        dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        if dup_idx is not None and not _admin_dup_targets_for(dup_targets, dup_idx) and dup_idx in selected:
+            selected = [idx for idx in selected if idx != dup_idx]
+            dup_targets.pop(str(dup_idx), None)
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(
+            reject_tpl_sel=selected,
+            reject_tpl_dup_targets=dup_targets,
+            reject_tpl_dup_idx=None,
+            reject_tpl_dup_choices=[],
+            reject_tpl_dup_mode=None,
+            reject_tpl_dup_view=None,
+        )
+        await _render_rejection_templates(cb, state, entry, data.get("reject_tpl_page", 0))
+        await ack(cb)
+        return
+
+    if action in DUP_QUERY_PROMPTS:
+        tpl_kind = "update_reject" if entry.get("type") == "update" else "reject"
+        templates = _load_templates(tpl_kind, lang)
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        dup_kind = _admin_dup_kind_for(templates, dup_idx)
+        if (action == "cat" and dup_kind not in {"plugin", "both"}) or (action == "fs" and dup_kind not in {"feature", "both"}):
+            await _render_admin_duplicate_menu(cb, state, entry, lang, request_token)
+            await ack(cb)
+            return
+        dup_mode, prompt_key = DUP_QUERY_PROMPTS[action]
+        token = _admin_request_token(request_id, request_token)
+        owner_id = cb.from_user.id if cb.from_user else 0
+        await state.set_state(AdminFlow.entering_duplicate_query)
+        await state.update_data(reject_tpl_dup_mode=dup_mode, reject_tpl_request_id=request_id)
+        await answer(
+            cb,
+            t(prompt_key, lang),
+            InlineKeyboardMarkup(inline_keyboard=[[_back(lang, f"adm:d:menu:{owner_id}:{token}")]]),
+            "admin",
+        )
+        await ack(cb)
+        return
+
+    await cb.answer()
+
+
+@router.message(AdminFlow.entering_duplicate_query)
+async def on_admin_duplicate_query_input(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    if (message.text or message.caption or "").lstrip().startswith("/"):
+        return
+    data = await state.get_data()
+    request_id = str(data.get("reject_tpl_request_id") or "")
+    entry = get_request_by_id(request_id) if request_id else None
+    if (
+        not entry
+        or not _ensure_request_role(message, entry)
+        or not templates_allowed(entry)
+        or entry.get("status") not in {"pending", "error", "scheduled", "rework"}
+    ):
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(**_clear_reject_tpl_state_fields())
+        await answer(message, _tr(message, "vote_expired"), admin_cancel_kb(_lang_for(message)), "admin")
+        return
+    if not await _check_template_snapshot(message, state, entry, data):
+        await state.set_state(AdminFlow.menu)
+        return
+    raw_query = (message.text or message.caption or "").strip()
+    if not raw_query:
+        await message.answer(_tr(message, "need_text"), disable_web_page_preview=True)
+        return
+    lang = _lang_for(message)
+    dup_mode = data.get("reject_tpl_dup_mode")
+    owner_id = message.from_user.id if message.from_user else 0
+    token = _admin_request_token(request_id)
+
+    if dup_mode == "custom":
+        raw_html = telegram_html(message.html_text or message.text or message.caption or "").strip()
+        if not raw_html:
+            await message.answer(_tr(message, "need_text"), disable_web_page_preview=True)
+            return
+        dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+        if dup_idx is None:
+            await state.set_state(AdminFlow.menu)
+            await state.update_data(reject_tpl_dup_mode=None)
+            await _render_rejection_templates(message, state, entry, data.get("reject_tpl_page", 0))
+            return
+        dup_targets = dict(data.get("reject_tpl_dup_targets") or {}) if isinstance(data.get("reject_tpl_dup_targets"), dict) else {}
+        targets = _admin_dup_targets_for(dup_targets, dup_idx)
+        if raw_html not in targets:
+            targets.append(raw_html)
+        dup_targets[str(dup_idx)] = targets
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(
+            reject_tpl_dup_targets=dup_targets,
+            reject_tpl_dup_idx=dup_idx,
+            reject_tpl_dup_choices=[],
+            reject_tpl_dup_mode=None,
+        )
+        await _render_admin_duplicate_menu(message, state, entry, lang, token)
+        return
+
+    if dup_mode == "catalog":
+        plugins, _ = search_plugins_ranked(raw_query, limit=10)
+        choices = catalog_duplicate_choices(plugins, lang, BOT_USERNAME)
+        search_cb = f"adm:d:cat:{owner_id}:{token}"
+    elif dup_mode == "feature":
+        features = search_client_features(raw_query, limit=10)
+        choices = feature_duplicate_choices(features, lang, include_client=True)
+        search_cb = f"adm:d:fs:{owner_id}:{token}"
+    else:
+        await state.set_state(AdminFlow.menu)
+        return
+
+    dup_idx = _resolve_admin_duplicate_index(data, entry, lang)
+    targets = _admin_dup_targets_for(data.get("reject_tpl_dup_targets"), dup_idx)
+    selected_indices = {i for i, (_, item_html) in enumerate(choices) if str(item_html).strip() in targets}
+    await state.update_data(
+        reject_tpl_dup_choices=choices,
+        reject_tpl_dup_query=raw_query,
+        reject_tpl_dup_search_mode=dup_mode,
+    )
+    if choices:
+        await state.set_state(AdminFlow.menu)
+        await state.update_data(reject_tpl_dup_mode=None, reject_tpl_dup_view="results")
+        await answer(
+            message,
+            t("dup_search_results", lang, count=len(choices)),
+            duplicate_results_kb(
+                [label for label, _ in choices],
+                owner_id, token, search_cb, lang=lang, prefix="adm:d",
+                selected_indices=selected_indices, selected_count=len(targets),
+            ),
+            "admin",
+        )
+        return
+
+    await answer(
+        message,
+        t("dup_search_empty", lang),
+        duplicate_results_kb([], owner_id, token, search_cb, lang=lang, prefix="adm:d", selected_count=len(targets)),
+        "admin",
+    )
 
 
 async def _notify_author_rework(bot, entry: dict, comment: str) -> None:

@@ -140,10 +140,19 @@ def connect():
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("ATTACH DATABASE ? AS catalog", (str(CATALOG_SQLITE_PATH),))
+        conn.execute("PRAGMA main.synchronous=NORMAL")
+        conn.execute("PRAGMA catalog.synchronous=NORMAL")
         return conn
     except BaseException:
         conn.close()
         raise
+
+
+def _enable_wal(conn):
+    for schema in ("main", "catalog"):
+        if conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0].lower() != "wal":
+            conn.execute(f"PRAGMA {schema}.journal_mode=WAL")
+        conn.execute(f"PRAGMA {schema}.synchronous=NORMAL")
 
 
 def _tables(conn, schema):
@@ -191,6 +200,7 @@ def initialize(import_legacy, prepare_config):
         with closing(connect()) as conn:
             marker = _validate(conn)
             if marker is not None:
+                _enable_wal(conn)
                 return marker
             for schema in ("main", "catalog"):
                 mode = conn.execute(f"PRAGMA {schema}.journal_mode=DELETE").fetchone()[0]
@@ -210,6 +220,7 @@ def initialize(import_legacy, prepare_config):
                     conn.execute(f"PRAGMA {schema}.application_id={APPLICATION_ID}")
                     conn.execute(f"PRAGMA {schema}.user_version={marker['id']}")
                 conn.commit()
+                _enable_wal(conn)
                 return marker
             except BaseException:
                 conn.rollback()

@@ -74,6 +74,7 @@ from core.storage import save_joinly
 from core.request_store import get_request_by_id, get_request_by_plugin_id, get_user_requests, request_callback_token, update_request_payload
 from bot.services.moderation import VOTABLE_REQUEST_STATUSES, forum_text_with_votes, public_vote_counts, vote_card_caption
 from bot.services.inline import answer_inline, parse_inline_language
+from bot.services.publish import plugin_deeplink_token
 
 router = Router(name="catalog-flow")
 BROADCAST_DISABLE_PAYLOAD = "simple_payment:broadcast_disable"
@@ -300,7 +301,7 @@ def build_inline_preview(entry: Dict[str, Any], lang: str, kind: str = "plugin")
 @router.callback_query(F.data == "catalog")
 async def on_catalog(cb: CallbackQuery, state: FSMContext) -> None:
     lang = await get_language(cb, state)
-    if await state.get_state() == UserFlow.searching.state:
+    if await state.get_state() in {UserFlow.searching.state, UserFlow.entering_joinly_chat.state}:
         await state.set_state(UserFlow.idle)
     await answer(
         cb,
@@ -767,6 +768,8 @@ async def on_profile(cb: CallbackQuery, state: FSMContext) -> None:
     if not cb.from_user:
         await cb.answer()
         return
+    if await state.get_state() == UserFlow.entering_joinly_chat.state:
+        await state.set_state(UserFlow.idle)
     text, keyboard = await build_profile(cb.from_user, state, lang)
     await answer(cb, text, keyboard, "profile")
     await ack(cb)
@@ -877,6 +880,7 @@ async def _render_profile_joinly(target: CallbackQuery | Message, state: FSMCont
         if isinstance(target, CallbackQuery):
             await target.answer()
         return
+    await state.set_state(UserFlow.idle)
 
     db = load_joinly()
     if not isinstance(db, dict):
@@ -1361,7 +1365,7 @@ async def on_inline(query: InlineQuery) -> None:
             description = f"{strip_html(author)} · {description}"
         link = plugin.get("channel_message", {}).get("link")
         reply_markup = None
-        deeplink = f"tg://resolve?domain={BOT_USERNAME}&start={slug}"
+        deeplink = f"https://t.me/{BOT_USERNAME}?start={plugin_deeplink_token(slug)}"
         if link:
             buttons = [
                 InlineKeyboardButton(text=t("catalog_inline_download", lang), url=link, style="success"),

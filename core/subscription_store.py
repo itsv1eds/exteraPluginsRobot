@@ -1,7 +1,9 @@
+import logging
 from typing import Any, Dict, List
 
 from core.storage import StorageError, load_subscriptions, save_subscriptions
 
+logger = logging.getLogger(__name__)
 
 ALL_SUBSCRIPTION_KEY = "all"
 
@@ -10,9 +12,8 @@ def _load_db() -> Dict[str, Any]:
     try:
         return load_subscriptions()
     except StorageError:
-        data: Dict[str, Any] = {"subscriptions": {}}
-        save_subscriptions(data)
-        return data
+        logger.exception("subscription_store: failed to load subscriptions")
+        raise
 
 
 def _save_db(data: Dict[str, Any]) -> None:

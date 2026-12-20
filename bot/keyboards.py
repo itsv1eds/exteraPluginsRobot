@@ -262,20 +262,6 @@ def icon_pack_draft_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     ])
 
 
-def quiz_kb(options: List[str], index: int, lang: str = "ru") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(str(number + 1), callback_data=f"quiz:a:{index}:{number}") for number in range(len(options))],
-        [_cancel(lang)],
-    ])
-
-
-def quiz_start_kb(lang: str = "ru") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(t("quiz_btn_start", lang), callback_data="quiz:start", icon="yes", style="success")],
-        [_cancel(lang, "cancel")],
-    ])
-
-
 def comment_skip_kb(lang: str, has_content: bool = False, media_count: int = 0,
                     required: bool = False, back: bool = False, send_key: str = "btn_comment_send") -> InlineKeyboardMarkup:
     rows = []
@@ -621,28 +607,6 @@ def moderation_person_kb(week: str, lang: str = "ru") -> InlineKeyboardMarkup:
     ])
 
 
-def admin_quiz_list_kb(items: List[Tuple[str, str]], page: int, total_pages: int,
-                       lang: str = "ru") -> InlineKeyboardMarkup:
-    rows = [[_btn(label, callback_data=f"adm:quiz:view:{qid}", icon="file")] for label, qid in items]
-    _add_pager(rows, page, total_pages, "adm:quiz")
-    rows.append([_btn(t("admin_quiz_btn_add", lang), callback_data="adm:quiz:add", icon="add", style="success")])
-    rows.append([_btn(t("admin_quiz_btn_restore", lang), callback_data="adm:quiz:restore", icon="updates")])
-    rows.append([_back(lang, "adm:cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def admin_quiz_item_kb(question_id: str, lang: str = "ru", edit_lang: str = "ru") -> InlineKeyboardMarkup:
-    other = SUPPORTED_LANGUAGES[(SUPPORTED_LANGUAGES.index(edit_lang) + 1) % len(SUPPORTED_LANGUAGES)]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(f"{LANGUAGE_FLAGS[edit_lang]} {t('admin_quiz_btn_lang', lang, value=edit_lang.upper())}",
-              callback_data=f"adm:quiz:lang:{question_id}:{other}")],
-        [_btn(t("admin_quiz_btn_text", lang), callback_data=f"adm:quiz:edit_text:{question_id}", icon="edit")],
-        [_btn(t("admin_quiz_btn_options", lang), callback_data=f"adm:quiz:edit_options:{question_id}", icon="edit")],
-        [_btn(t("btn_delete", lang), callback_data=f"adm:quiz:del:{question_id}", icon="delete", style="danger")],
-        [_back(lang, "adm:cancel")],
-    ])
-
-
 def admin_backup_kb(cfg: dict, lang: str = "ru") -> InlineKeyboardMarkup:
     auto = bool(cfg.get("auto_enabled"))
     interval = int(cfg.get("interval_hours") or 24)
@@ -895,10 +859,7 @@ def admin_config_channels_kb(lang: str = "ru") -> InlineKeyboardMarkup:
 
 def admin_config_moderation_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            _btn(t("admin_btn_quiz", lang), callback_data="adm:quiz:0", icon="requests"),
-            _btn(t("admin_cfg_reject_templates", lang), callback_data="adm:rejtpl_cfg:reject", icon="file"),
-        ],
+        [_btn(t("admin_cfg_reject_templates", lang), callback_data="adm:rejtpl_cfg:reject", icon="file")],
         [
             _btn(t("admin_cfg_moderation_forum_chat_id", lang), callback_data="adm:config:moderation.forum_chat_id", icon="requests"),
             _btn(t("admin_cfg_moderation_forum_topic_id", lang), callback_data="adm:config:moderation.forum_topic_id", icon="file"),

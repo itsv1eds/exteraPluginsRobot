@@ -36,7 +36,6 @@ class UserFlow(StatesGroup):
     entering_moderation_contact = State()
     entering_request_appeal = State()
     entering_update_note = State()
-    passing_quiz = State()
 
     choosing_plugin_to_update = State()
     uploading_update_file = State()
@@ -52,9 +51,6 @@ class AdminFlow(StatesGroup):
     editing_draft_field = State()
     entering_reject_comment = State()
     entering_catalog_delete_reason = State()
-    editing_quiz_text = State()
-    editing_quiz_options = State()
-    adding_quiz_question = State()
     entering_rework_comment = State()
     entering_author_message = State()
     entering_reject_template = State()

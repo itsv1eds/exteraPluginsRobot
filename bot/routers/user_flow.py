@@ -29,8 +29,6 @@ from bot.formatting import plain_html, strip_blockquote_tags, telegram_html, use
 from bot.helpers import ack, answer, extract_html_text, spawn_background, try_react_pray
 from bot.menu_owner import MenuOwnerMiddleware, remember_menu_owner
 from bot.keyboards import (
-    quiz_kb,
-    quiz_start_kb,
     banned_appeal_kb,
     cancel_confirm_kb,
     cancel_kb,
@@ -46,7 +44,6 @@ from bot.keyboards import (
     submit_type_kb,
     user_plugins_kb,
 )
-from core.storage import QUIZ_QUESTIONS_PER_RUN, build_quiz
 from bot.cache import get_admins, get_admins_plugins, get_categories
 from bot.services.approval import (
     approval_status_text,
@@ -99,7 +96,7 @@ from core.request_store import (
     update_request_payload,
     update_request_status,
 )
-from core.user_store import get_user, get_user_language, is_user_banned, set_user_language, update_user
+from core.user_store import get_user_language, is_user_banned, set_user_language
 from core.user_store import set_broadcast_enabled, set_paid_broadcast_disable
 
 router = Router(name="user-flow")
@@ -987,59 +984,6 @@ async def on_submit(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
-async def _start_quiz(target, state: FSMContext, lang: str) -> None:
-    quiz = build_quiz(lang, QUIZ_QUESTIONS_PER_RUN)
-    await state.set_state(UserFlow.passing_quiz)
-    await state.update_data(quiz=quiz, quiz_index=0)
-    await _render_quiz_question(target, state, lang)
-
-
-async def _render_quiz_question(target, state: FSMContext, lang: str) -> None:
-    data = await state.get_data()
-    quiz = data.get("quiz") or []
-    idx = int(data.get("quiz_index") or 0)
-    if idx >= len(quiz):
-        return
-    q = quiz[idx]
-    options = "\n".join(f"<b>{number}.</b> {plain_html(option)}" for number, option in enumerate(q["options"], 1))
-    await answer(
-        target,
-        t("quiz_question", lang, current=idx + 1, total=len(quiz), text=f"{plain_html(q['text'])}\n\n{options}"),
-        quiz_kb(q["options"], idx, lang),
-        "new",
-    )
-
-
-@router.callback_query(UserFlow.passing_quiz, F.data.regexp(r"^quiz:a:\d+:\d+$"))
-async def on_quiz_answer(cb: CallbackQuery, state: FSMContext) -> None:
-    lang = await get_language(cb, state)
-    _, _, idx_raw, choice_raw = cb.data.split(":")
-    data = await state.get_data()
-    quiz = data.get("quiz") or []
-    idx = int(data.get("quiz_index") or 0)
-    if int(idx_raw) != idx or idx >= len(quiz):
-        await cb.answer()
-        return
-
-    if int(choice_raw) != int(quiz[idx]["correct"]):
-        await cb.answer(t("quiz_wrong", lang), show_alert=True)
-        await _start_quiz(cb, state, lang)
-        return
-
-    idx += 1
-    await state.update_data(quiz_index=idx)
-    if idx < len(quiz):
-        await _render_quiz_question(cb, state, lang)
-        await ack(cb)
-        return
-
-    await state.update_data(quiz=None, quiz_index=0)
-    if cb.from_user:
-        update_user(cb.from_user.id, quiz_passed_at=datetime.now(timezone.utc).isoformat())
-    await _begin_plugin_upload(cb, state, lang)
-    await ack(cb, t("quiz_passed", lang))
-
-
 async def _begin_plugin_upload(cb: CallbackQuery, state: FSMContext, lang: str) -> None:
     if cb.from_user:
         discard_user_drafts(cb.from_user.id)
@@ -1053,20 +997,7 @@ async def on_submit_plugin(cb: CallbackQuery, state: FSMContext) -> None:
     if not await _ensure_not_banned(cb, state):
         return
     lang = await get_language(cb, state)
-    if cb.from_user and get_user(cb.from_user.id).get("quiz_passed_at"):
-        await _begin_plugin_upload(cb, state, lang)
-        await ack(cb)
-        return
-    await state.set_state(UserFlow.passing_quiz)
-    await answer(cb, t("quiz_intro", lang, count=QUIZ_QUESTIONS_PER_RUN), quiz_start_kb(lang), "new")
-    await ack(cb)
-
-
-@router.callback_query(UserFlow.passing_quiz, F.data == "quiz:start")
-async def on_quiz_start(cb: CallbackQuery, state: FSMContext) -> None:
-    if not await _ensure_not_banned(cb, state):
-        return
-    await _start_quiz(cb, state, await get_language(cb, state))
+    await _begin_plugin_upload(cb, state, lang)
     await ack(cb)
 
 

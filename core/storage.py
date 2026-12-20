@@ -1,6 +1,5 @@
 import asyncio
 import json
-import random
 import logging
 import os
 import sqlite3
@@ -11,10 +10,7 @@ from copy import deepcopy
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from functools import lru_cache
-
-from bot.languages import SUPPORTED_LANGUAGES, localized_value, normalize_language
+from typing import Any, Dict, Optional
 
 from core.runtime_config import merge_secrets, persisted_secrets, read_secrets, split_config, write_secrets
 import core.storage_layout as _layout
@@ -40,7 +36,6 @@ _DOC_AUDIT = "audit"
 _DOC_POSTER = "poster"
 _DOC_DIALOGS = "dialogs"
 _DOC_STATS = "stats"
-_DOC_QUIZ = "quiz"
 _DOC_BROADCASTS = "broadcasts"
 
 _cache: Dict[str, Dict[str, Any]] = {}
@@ -174,7 +169,7 @@ def _import_legacy(conn, source):
     if table_exists(source, "kv_store"):
         kv = {str(row[0]): row[1] for row in source.execute("SELECT key, CAST(value AS BLOB) FROM kv_store")}
     known = set(_WRITERS) | {"settings"}
-    retired = {"stenka", "snowflake"}
+    retired = {"stenka", "snowflake", "quiz"}
     for key, (value, updated_at) in documents.items():
         if key in (MIGRATION_KEY, _CONFIG_META_KEY):
             continue
@@ -336,8 +331,6 @@ def _is_doc_empty(doc_key: str, data: Dict[str, Any]) -> bool:
         return not (data.get("channels") or data.get("posts"))
     if doc_key == _DOC_AUDIT:
         return not bool(data.get("events"))
-    if doc_key == _DOC_QUIZ:
-        return not bool(data.get("questions"))
     if doc_key == _DOC_BROADCASTS:
         return not bool(data.get("runs"))
     return len(data) == 0
@@ -728,13 +721,6 @@ def _write_audit_doc(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
     _mark_initialized(conn, _DOC_AUDIT)
 
 
-def _read_quiz_doc(conn: sqlite3.Connection) -> Dict[str, Any]:
-    data = _get_meta_json(conn, _meta_key(_DOC_QUIZ), {})
-    if not isinstance(data.get("questions"), list):
-        data["questions"] = []
-    return data
-
-
 def _read_broadcasts_doc(conn: sqlite3.Connection) -> Dict[str, Any]:
     data = _get_meta_json(conn, _meta_key(_DOC_BROADCASTS), {})
     if not isinstance(data.get("runs"), list):
@@ -748,14 +734,6 @@ def _write_broadcasts_doc(conn: sqlite3.Connection, data: Dict[str, Any]) -> Non
         payload["runs"] = []
     _set_meta_json(conn, _meta_key(_DOC_BROADCASTS), payload)
     _mark_initialized(conn, _DOC_BROADCASTS)
-
-
-def _write_quiz_doc(conn: sqlite3.Connection, data: Dict[str, Any]) -> None:
-    payload = dict(data) if isinstance(data, dict) else {}
-    if not isinstance(payload.get("questions"), list):
-        payload["questions"] = []
-    _set_meta_json(conn, _meta_key(_DOC_QUIZ), payload)
-    _mark_initialized(conn, _DOC_QUIZ)
 
 
 def _read_dialogs_doc(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -808,7 +786,6 @@ _READERS = {
     _DOC_POSTER: _read_poster_doc,
     _DOC_DIALOGS: _read_dialogs_doc,
     _DOC_STATS: _read_stats_doc,
-    _DOC_QUIZ: _read_quiz_doc,
     _DOC_BROADCASTS: _read_broadcasts_doc,
 }
 
@@ -828,7 +805,6 @@ _WRITERS = {
     _DOC_POSTER: _write_poster_doc,
     _DOC_DIALOGS: _write_dialogs_doc,
     _DOC_STATS: _write_stats_doc,
-    _DOC_QUIZ: _write_quiz_doc,
     _DOC_BROADCASTS: _write_broadcasts_doc,
 }
 
@@ -1112,158 +1088,6 @@ def save_joinly(data: Dict[str, Any]) -> None:
     _save_sync(_DOC_JOINLY, data)
 
 
-QUIZ_QUESTIONS_PER_RUN = 6
-QUIZ_OPTIONS_PER_QUESTION = 4
-_QUIZ_SEED_FILE = ROOT / "quiz_seed.json"
-
-
-def _normalize_quiz_question(item: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(item, dict):
-        return None
-    if "uk" in item:
-        item = {**item, "ua": item.get("ua") or item["uk"]}
-    result: Dict[str, Any] = {"id": str(item.get("id") or "").strip()}
-    if not result["id"]:
-        return None
-    for lang in SUPPORTED_LANGUAGES:
-        block = item.get(lang)
-        if isinstance(block, (list, tuple)) and len(block) == 2:
-            text, options = block
-        elif isinstance(block, dict):
-            text, options = block.get("text"), block.get("options")
-        else:
-            continue
-        options = [str(o).strip() for o in (options or []) if str(o).strip()]
-        text = str(text or "").strip()
-        if text and len(options) >= 2:
-            result[lang] = [text, options]
-    return result if any(result.get(lang) for lang in SUPPORTED_LANGUAGES) else None
-
-
-@lru_cache(maxsize=1)
-def _quiz_translations() -> dict:
-    questions = {}
-    for lang in SUPPORTED_LANGUAGES:
-        path = ROOT / "bot/locales/quiz" / f"{lang}.json"
-        for question_id, block in json.loads(path.read_text(encoding="utf-8")).items():
-            questions.setdefault(question_id, {"id": question_id})[lang] = block
-    return questions
-
-
-def _add_quiz_translations(items: list) -> bool:
-    changed = False
-    defaults = _quiz_translations()
-    for item in items:
-        seed = defaults.get(item["id"])
-        originals = [lang for lang in ("ru", "en") if item.get(lang)]
-        if not seed or not originals or any(item[lang] != seed.get(lang) for lang in originals):
-            continue
-        for lang in SUPPORTED_LANGUAGES:
-            if not item.get(lang) and seed.get(lang):
-                item[lang] = deepcopy(seed[lang])
-                changed = True
-    return changed
-
-
-def quiz_seed_questions() -> List[Dict[str, Any]]:
-    try:
-        raw = json.loads(_QUIZ_SEED_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raw = list(_quiz_translations().values())
-    items = raw.get("questions") if isinstance(raw, dict) else raw
-    questions = [q for q in (_normalize_quiz_question(i) for i in (items or [])) if q]
-    _add_quiz_translations(questions)
-    return questions
-
-
-def load_quiz_questions() -> List[Dict[str, Any]]:
-    stored = _normalize_dict(_get_cached(_DOC_QUIZ), {"questions": []}).get("questions")
-    items = [q for q in (_normalize_quiz_question(i) for i in (stored or [])) if q]
-    if items:
-        changed = items != stored
-        if _add_quiz_translations(items) or changed:
-            save_quiz_questions(items)
-        return items
-    seeded = quiz_seed_questions()
-    if seeded:
-        save_quiz_questions(seeded)
-    return seeded
-
-
-def save_quiz_questions(items: List[Dict[str, Any]]) -> None:
-    _save_sync(_DOC_QUIZ, {
-        "questions": [q for q in (_normalize_quiz_question(i) for i in items) if q],
-    })
-
-
-def update_quiz_question(question_id: str, lang: str, text: str | None = None,
-                         options: List[str] | None = None) -> bool:
-    lang = normalize_language(lang, None)
-    if not lang:
-        return False
-    items = load_quiz_questions()
-    for item in items:
-        if item["id"] != question_id:
-            continue
-        lang = normalize_language(lang)
-        block = localized_value(item, lang, ["", []])
-        item[lang] = [
-            str(text if text is not None else block[0]).strip(),
-            [str(o).strip() for o in (options if options is not None else block[1]) if str(o).strip()],
-        ]
-        save_quiz_questions(items)
-        return True
-    return False
-
-
-def add_quiz_question(question_id: str, lang: str, text: str, options: List[str]) -> bool:
-    lang = normalize_language(lang, None)
-    if not lang:
-        return False
-    items = load_quiz_questions()
-    question_id = str(question_id or "").strip()
-    if not question_id or any(q["id"] == question_id for q in items):
-        return False
-    entry = _normalize_quiz_question({"id": question_id, lang: [text, options]})
-    if not entry:
-        return False
-    items.append(entry)
-    save_quiz_questions(items)
-    return True
-
-
-def delete_quiz_question(question_id: str) -> bool:
-    items = load_quiz_questions()
-    remaining = [q for q in items if q["id"] != question_id]
-    if len(remaining) == len(items):
-        return False
-    save_quiz_questions(remaining)
-    return True
-
-
-def restore_quiz_defaults() -> int:
-    items = quiz_seed_questions()
-    save_quiz_questions(items)
-    return len(items)
-
-
-def build_quiz(lang: str = "ru", count: int = QUIZ_QUESTIONS_PER_RUN) -> List[Dict[str, Any]]:
-    pool = load_quiz_questions()
-    quiz: List[Dict[str, Any]] = []
-    for item in random.sample(pool, min(count, len(pool))):
-        text, options = localized_value(item, lang)
-        correct = options[0]
-        shuffled = list(options)
-        random.shuffle(shuffled)
-        quiz.append({
-            "id": item["id"],
-            "text": text,
-            "options": shuffled,
-            "correct": shuffled.index(correct),
-        })
-    return quiz
-
-
 def load_audit() -> Dict[str, Any]:
     return _normalize_dict(_get_cached(_DOC_AUDIT), {"events": []})
 
@@ -1347,6 +1171,5 @@ async def preload_storage() -> None:
         _DOC_UPDATED,
         _DOC_JOINLY,
         _DOC_AUDIT,
-        _DOC_QUIZ,
     ):
         await asyncio.to_thread(_get_cached, doc_key)

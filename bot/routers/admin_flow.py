@@ -17,7 +17,7 @@ from bot.services.approval import (
     approval_status_text, approve_request, can_approve_request, can_edit_request,
     notify_author_approval, schedule_request,
 )
-from bot.languages import normalize_language, localized_value
+from bot.languages import localized_value
 from bot.services.reason_templates import (
     TEMPLATE_CONFIG_KEYS, TEMPLATES_LIMIT, load_reason_templates,
     template_kind, template_page, templates_allowed,
@@ -46,8 +46,6 @@ from bot.helpers import ack, answer, blank_and_delete, spawn_background
 from bot.menu_owner import MenuOwnerMiddleware, remember_menu_owner
 from bot.services.audit import add_audit_event, audit_events_count, audit_events_page, recent_audit_events
 from bot.keyboards import (
-    admin_quiz_item_kb,
-    admin_quiz_list_kb,
     admin_schedule_presets_kb,
     admin_actions_kb,
     admin_banned_kb,
@@ -160,7 +158,7 @@ from core.request_store import (
     update_request_payload,
     update_request_status,
 )
-from core.storage import ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, DATA_DIR, QUIZ_OPTIONS_PER_QUESTION, QUIZ_QUESTIONS_PER_RUN, add_quiz_question, delete_quiz_question, load_config, load_plugins, load_quiz_questions, restore_quiz_defaults, save_config, save_plugins, update_quiz_question
+from core.storage import ADMIN_SQLITE_PATH, CATALOG_SQLITE_PATH, DATA_DIR, load_config, load_plugins, save_config, save_plugins
 from core.user_store import ban_user, get_banned_users, hidden_moderation_templates, is_broadcast_enabled, list_users, moderation_preferences, set_moderation_preference, set_moderation_template_hidden, unban_user
 from core.catalog import invalidate_catalog_cache
 
@@ -729,7 +727,7 @@ async def _render_scheduled_post_view(target: CallbackQuery | Message, state: FS
 
 
 _PAGINATED_TOKEN_RE = re.compile(
-    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|quiz|auditlog|rejapp|audit(?::[a-z]+)?)):\d+$"
+    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|auditlog|rejapp|audit(?::[a-z]+)?)):\d+$"
 )
 
 
@@ -760,8 +758,7 @@ _TRANSIENT_ADMIN_STATES = {
     "AdminFlow:adding_schedule_preset", "AdminFlow:editing_scheduled_time",
     "AdminFlow:scheduled_post_edit_text",
     "AdminFlow:entering_broadcast",
-    "AdminFlow:confirming_broadcast", "AdminFlow:editing_quiz_text",
-    "AdminFlow:editing_quiz_options", "AdminFlow:adding_quiz_question",
+    "AdminFlow:confirming_broadcast",
     "AdminFlow:uploading_request_file", "AdminFlow:entering_catalog_delete_reason",
     "AdminFlow:entering_post", "AdminFlow:confirming_post", "AdminFlow:scheduling_post",
     "AdminFlow:scheduling_plugin", "AdminFlow:scheduled_post_edit_time",
@@ -1478,7 +1475,7 @@ def _public_vote_query(entry: dict | None) -> str | None:
 
 _SUPER_ONLY_NAV_PREFIXES = (
     "adm:config", "adm:broadcast", "adm:stats", "adm:modstats", "adm:banned", "adm:blocklist", "adm:backup",
-    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq", "adm:quiz",
+    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq",
     "adm:edit_plugins", "adm:link_author", "adm:icons", "adm:pack", "adm:prepublish:",
 )
 
@@ -1516,10 +1513,6 @@ async def _render_nav_token(cb: CallbackQuery, state: FSMContext, token: str) ->
         await answer(cb, _post_section_text(lang), admin_post_section_kb(lang=lang), "admin")
     elif token == "adm:config":
         await _render_config(cb, state)
-    elif token.startswith("adm:quiz:view:"):
-        await _render_quiz_item(cb, state, token.split(":", 3)[3])
-    elif token.startswith("adm:quiz:"):
-        await _render_quiz_list(cb, state, int(token.rsplit(":", 1)[-1]))
     elif token.startswith("adm:config:admins_"):
         await _render_admins_manage(cb, state, token.split(":", 2)[2])
     elif token == "adm:stats":
@@ -6791,203 +6784,6 @@ async def on_admin_unblock(cb: CallbackQuery, state: FSMContext) -> None:
         )
     await _render_blocklist(cb, state)
     await ack(cb, _tr(cb, "admin_unblocked", id=plugin_id), show_alert=True)
-
-
-_QUIZ_PAGE_SIZE = 8
-
-
-def _quiz_edit_lang(data: dict) -> str:
-    return normalize_language(data.get("quiz_edit_lang"))
-
-
-def _quiz_block(question: dict, lang: str) -> tuple[str, list[str]]:
-    block = localized_value(question, lang, ["", []])
-    return str(block[0]), list(block[1])
-
-
-async def _render_quiz_list(target, state: FSMContext, page: int) -> None:
-    lang = _lang_for(target)
-    questions = load_quiz_questions()
-    total_pages = max(1, math.ceil(len(questions) / _QUIZ_PAGE_SIZE))
-    page = max(0, min(page, total_pages - 1))
-    await _nav_push(state, f"adm:quiz:{page}")
-    chunk = questions[page * _QUIZ_PAGE_SIZE:(page + 1) * _QUIZ_PAGE_SIZE]
-
-    edit_lang = _quiz_edit_lang(await state.get_data())
-    items = []
-    for index, question in enumerate(chunk, start=page * _QUIZ_PAGE_SIZE + 1):
-        text, _ = _quiz_block(question, edit_lang)
-        items.append((f"{index}. {text}", question["id"]))
-
-    await state.set_state(AdminFlow.menu)
-    await answer(
-        target,
-        _tr(target, "admin_quiz_title", count=len(questions), per_quiz=QUIZ_QUESTIONS_PER_RUN),
-        admin_quiz_list_kb(items, page, total_pages, lang=lang),
-        "admin",
-    )
-
-
-async def _render_quiz_item(target, state: FSMContext, question_id: str) -> None:
-    lang = _lang_for(target)
-    questions = load_quiz_questions()
-    question = next((q for q in questions if q["id"] == question_id), None)
-    if not question:
-        await _render_quiz_list(target, state, 0)
-        return
-
-    edit_lang = _quiz_edit_lang(await state.get_data())
-    text, options = _quiz_block(question, edit_lang)
-    rendered = "\n".join(
-        f"{emoji_html('yes') if idx == 0 else '•'} {plain_html(option)}" for idx, option in enumerate(options)
-    )
-    body = _tr(
-        target, "admin_quiz_view",
-        index=questions.index(question) + 1, total=len(questions),
-        id=plain_html(question["id"]), text=plain_html(text), options=rendered,
-    ) + "\n\n" + _tr(target, "admin_quiz_correct_hint")
-
-    await state.update_data(quiz_current=question_id)
-    await _nav_push(state, f"adm:quiz:view:{question_id}")
-    await state.set_state(AdminFlow.menu)
-    await answer(target, body, admin_quiz_item_kb(question_id, lang=lang, edit_lang=edit_lang), "admin")
-
-
-@router.callback_query(F.data.regexp(r"^adm:quiz:\d+$"))
-async def on_admin_quiz(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    page = int(cb.data.split(":")[2])
-    await _nav_push(state, "adm:config")
-    await _nav_push(state, "adm:config_section:moderation")
-    await _nav_push(state, "adm:quiz:0")
-    await _render_quiz_list(cb, state, page)
-    await ack(cb)
-
-
-@router.callback_query(F.data.startswith("adm:quiz:view:"))
-async def on_admin_quiz_view(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    await _render_quiz_item(cb, state, cb.data.split(":", 3)[3])
-    await ack(cb)
-
-
-@router.callback_query(F.data.startswith("adm:quiz:lang:"))
-async def on_admin_quiz_lang(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    parts = cb.data.split(":")
-    edit_lang = normalize_language(parts[4], None)
-    if not edit_lang:
-        await ack(cb)
-        return
-    await state.update_data(quiz_edit_lang=edit_lang)
-    await _render_quiz_item(cb, state, parts[3])
-    await ack(cb)
-
-
-@router.callback_query(F.data.startswith("adm:quiz:edit_text:"))
-async def on_admin_quiz_edit_text(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    edit_lang = _quiz_edit_lang(await state.get_data())
-    await state.update_data(quiz_current=cb.data.split(":", 3)[3])
-    await state.set_state(AdminFlow.editing_quiz_text)
-    await answer(cb, _tr(cb, "admin_quiz_edit_text", value=edit_lang.upper()), admin_cancel_kb(_lang_for(cb)), "admin")
-    await ack(cb)
-
-
-@router.callback_query(F.data.startswith("adm:quiz:edit_options:"))
-async def on_admin_quiz_edit_options(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    edit_lang = _quiz_edit_lang(await state.get_data())
-    await state.update_data(quiz_current=cb.data.split(":", 3)[3])
-    await state.set_state(AdminFlow.editing_quiz_options)
-    await answer(
-        cb,
-        _tr(cb, "admin_quiz_edit_options", value=edit_lang.upper(), count=QUIZ_OPTIONS_PER_QUESTION),
-        admin_cancel_kb(_lang_for(cb)),
-        "admin",
-    )
-    await ack(cb)
-
-
-@router.callback_query(F.data.startswith("adm:quiz:del:"))
-async def on_admin_quiz_delete(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    delete_quiz_question(cb.data.split(":", 3)[3])
-    await _render_quiz_list(cb, state, 0)
-    await ack(cb, _tr(cb, "admin_quiz_deleted"))
-
-
-@router.callback_query(F.data == "adm:quiz:add")
-async def on_admin_quiz_add(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    await state.set_state(AdminFlow.adding_quiz_question)
-    await answer(cb, _tr(cb, "admin_quiz_add"), admin_cancel_kb(_lang_for(cb)), "admin")
-    await ack(cb)
-
-
-@router.callback_query(F.data == "adm:quiz:restore")
-async def on_admin_quiz_restore(cb: CallbackQuery, state: FSMContext) -> None:
-    if not _is_super_admin(cb):
-        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
-        return
-    count = restore_quiz_defaults()
-    await _render_quiz_list(cb, state, 0)
-    await ack(cb, _tr(cb, "admin_quiz_restored", count=count), show_alert=True)
-
-
-@router.message(AdminFlow.editing_quiz_text)
-async def on_admin_quiz_text_value(message: Message, state: FSMContext) -> None:
-    if not _is_super_admin(message):
-        return
-    text = (message.text or "").strip()
-    if not text:
-        await message.answer(_tr(message, "need_text"), parse_mode=ParseMode.HTML)
-        return
-    data = await state.get_data()
-    update_quiz_question(str(data.get("quiz_current") or ""), _quiz_edit_lang(data), text=text)
-    await _render_quiz_item(message, state, str(data.get("quiz_current") or ""))
-
-
-@router.message(AdminFlow.editing_quiz_options)
-async def on_admin_quiz_options_value(message: Message, state: FSMContext) -> None:
-    if not _is_super_admin(message):
-        return
-    options = [line.strip() for line in (message.text or "").splitlines() if line.strip()]
-    if len(options) < 2:
-        await message.answer(_tr(message, "admin_quiz_bad_format"), parse_mode=ParseMode.HTML)
-        return
-    data = await state.get_data()
-    update_quiz_question(str(data.get("quiz_current") or ""), _quiz_edit_lang(data), options=options)
-    await _render_quiz_item(message, state, str(data.get("quiz_current") or ""))
-
-
-@router.message(AdminFlow.adding_quiz_question)
-async def on_admin_quiz_add_value(message: Message, state: FSMContext) -> None:
-    if not _is_super_admin(message):
-        return
-    lines = [line.strip() for line in (message.text or "").splitlines() if line.strip()]
-    if len(lines) < 4:
-        await message.answer(_tr(message, "admin_quiz_bad_format"), parse_mode=ParseMode.HTML)
-        return
-    data = await state.get_data()
-    if not add_quiz_question(lines[0], _quiz_edit_lang(data), lines[1], lines[2:]):
-        await message.answer(_tr(message, "admin_quiz_bad_id"), parse_mode=ParseMode.HTML)
-        return
-    await _render_quiz_item(message, state, lines[0])
 
 
 @router.callback_query(F.data.startswith("adm:media:"))

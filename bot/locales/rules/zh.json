@@ -1,5 +1,5 @@
 {
-  "rules_before_submit": "投稿前先点开机器人里的<b>「规则」</b>，里面写清了哪些能过审、哪些会直接被拒，以及为什么高风险插件不进目录。完整版见频道：https://t.me/exteraPluginsSup/93",
+  "rules_before_submit": "投稿前先点开机器人里的<b>「规则」</b>，里面写清了哪些能过审、哪些会直接被拒，以及为什么高风险插件不进目录。",
   "btn_rules": "规则",
   "rules_tab_title": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>目录规则</b>\n\n点开下面任意章节，查看插件要求、明令禁止的功能和审核流程。",
   "rules_btn_prev": "上一条",

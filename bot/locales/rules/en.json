@@ -1,5 +1,5 @@
 {
-  "rules_before_submit": "Read the <b>Rules</b> section in this bot before you submit. It covers what passes review, what gets rejected on sight, and why risky plugins stay out. Full text in the channel: https://t.me/exteraPluginsSup/93",
+  "rules_before_submit": "Read the <b>Rules</b> section in this bot before you submit. It covers what passes review, what gets rejected on sight, and why risky plugins stay out.",
   "btn_rules": "Rules",
   "rules_tab_title": "<tg-emoji emoji-id=\"5398022602507723050\">📄</tg-emoji> <b>Catalog rules</b>\n\nPick any section below to see what flies in moderation, what is banned outright, and how submissions are reviewed.",
   "rules_btn_prev": "Previous",

@@ -9,8 +9,11 @@ TEXTS: dict[str, dict[str, str]] = {}
 _LOCALES_DIR = Path(__file__).parent / "locales"
 
 for _language in SUPPORTED_LANGUAGES:
-    for _folder in (_LOCALES_DIR, _LOCALES_DIR / "rules"):
-        _translations = json.loads((_folder / f"{_language}.json").read_text(encoding="utf-8"))
+    for _folder in (_LOCALES_DIR, _LOCALES_DIR / "rules", _LOCALES_DIR / "info"):
+        _locale_path = _folder / f"{_language}.json"
+        if not _locale_path.exists():
+            continue
+        _translations = json.loads(_locale_path.read_text(encoding="utf-8"))
         for _key, _value in _translations.items():
             if not isinstance(_value, str):
                 raise ValueError(f"Invalid translation: {_language}:{_key}")

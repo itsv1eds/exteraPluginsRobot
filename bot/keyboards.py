@@ -219,6 +219,12 @@ def inline_rule_kb(bot_username: str, rule_id: str, lang: str) -> InlineKeyboard
     ]])
 
 
+def inline_post_url_kb(url: str, lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        _btn(t("btn_open_post", lang), url=url, icon="link"),
+    ]])
+
+
 def cancel_confirm_kb(prefix: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         _btn(t("btn_cancel_submission", lang), callback_data="cancel:confirm", style="danger", icon="delete"),

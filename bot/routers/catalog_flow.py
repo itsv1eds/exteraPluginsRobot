@@ -25,7 +25,7 @@ from aiogram.exceptions import TelegramBadRequest
 
 from bot.routers import joinly_flow
 from bot.cache import get_admins_super, get_categories, get_icons
-from bot.constants import BOT_USERNAME, PAGE_SIZE
+from bot.constants import BOT_USERNAME, INFO_INLINE_ITEMS, PAGE_SIZE, SECURITY_INLINE_ITEMS
 from bot.context import get_language, get_lang
 from bot.languages import category_labels, localized_value
 from core.categories import categories_for
@@ -44,6 +44,7 @@ from bot.keyboards import (
     plugin_detail_kb,
     profile_kb,
     broadcast_kb,
+    inline_post_url_kb,
     inline_rule_kb,
     search_kb,
     moderation_inline_vote_url_kb,
@@ -85,6 +86,8 @@ BROADCAST_DISABLE_PRICE = 50
 _INLINE_PAGE = 20
 _INLINE_SEARCH_LIMIT = 200
 _INLINE_RULE_RE = re.compile(r"^-(?:правило|правила|rules?)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_INLINE_INFO_RE = re.compile(r"^-(?:информ|инфо|inform|info)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_INLINE_SECURITY_RE = re.compile(r"^-(?:безопасность|безоп|security|sec)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 router.callback_query.middleware(MenuOwnerMiddleware())
 logger = logging.getLogger(__name__)
 
@@ -1259,6 +1262,39 @@ async def on_my_items(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
+def _build_inline_info_results(
+    items: tuple[tuple[str, str], ...],
+    sub_query: str,
+    lang: str,
+    prefix: str,
+) -> list[InlineQueryResultArticle]:
+    results = []
+    for item_key, post_url in items:
+        title = t(f"{item_key}_title", lang)
+        body = t(f"{item_key}_text", lang)
+        body_plain = strip_html(body)
+        if sub_query and (
+            sub_query not in title.lower()
+            and sub_query not in body_plain.lower()
+            and sub_query not in item_key.lower()
+        ):
+            continue
+        results.append(
+            InlineQueryResultArticle(
+                id=f"{prefix}:{item_key}:{lang}",
+                title=title,
+                description=body_plain[:120],
+                input_message_content=InputTextMessageContent(
+                    message_text=body,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                ),
+                reply_markup=inline_post_url_kb(post_url, lang),
+            )
+        )
+    return results
+
+
 @router.inline_query()
 async def on_inline(query: InlineQuery) -> None:
     text, lang = parse_inline_language(query.query, get_lang(query.from_user.id if query.from_user else None))
@@ -1311,6 +1347,21 @@ async def on_inline(query: InlineQuery) -> None:
             )
         await answer_inline(query, rule_results, cache_time=60, is_personal=True)
         return
+
+    for pattern, items, prefix in (
+        (_INLINE_INFO_RE, INFO_INLINE_ITEMS, "info"),
+        (_INLINE_SECURITY_RE, SECURITY_INLINE_ITEMS, "sec"),
+    ):
+        match = pattern.match(text)
+        if match:
+            sub_query = (match.group(1) or "").strip().lower()
+            await answer_inline(
+                query,
+                _build_inline_info_results(items, sub_query, lang, prefix),
+                cache_time=60,
+                is_personal=True,
+            )
+            return
 
     results = []
     user_id = query.from_user.id if query.from_user else 0

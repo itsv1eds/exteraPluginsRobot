@@ -156,7 +156,7 @@ def _channel_kb(chat_id: int, lang: str) -> InlineKeyboardMarkup:
 
 def _skip_kb(step: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(t("poster_btn_skip", lang), callback_data=f"pstr:skip:{step}", icon="forward")],
+        [_btn(t("btn_skip", lang), callback_data=f"pstr:skip:{step}", icon="forward")],
         [_cancel(lang, "pstr:home")],
     ])
 
@@ -597,7 +597,7 @@ _REPEAT_LABELS = {
 def _preview_kb(lang: str, admin_mode: bool = False, autodel_label: str = "нет",
                 repeat_label: str = "нет", rich: bool = False) -> InlineKeyboardMarkup:
     rows = [
-        [_btn(t("poster_btn_edit_text", lang), callback_data="pstr:edit:text", icon="edit")],
+        [_btn(t("btn_edit_text", lang), callback_data="pstr:edit:text", icon="edit")],
         [_btn(t("poster_btn_rich_on" if rich else "poster_btn_rich_off", lang),
               callback_data="pstr:preview:rich", icon="art",
               style="success" if rich else None)],
@@ -614,8 +614,8 @@ def _preview_kb(lang: str, admin_mode: bool = False, autodel_label: str = "не�
     ]
     if admin_mode:
         rows.append([_btn(t("poster_btn_updated_plugins", lang), callback_data="pstr:preview:upd", icon="updates")])
-    rows.append([_btn(t("poster_btn_publish_now", lang), callback_data="pstr:publishnow", icon="send", style="success")])
-    rows.append([_btn(t("poster_btn_schedule", lang), callback_data="pstr:schedule", icon="clock", style="success")])
+    rows.append([_btn(t("btn_publish_now", lang), callback_data="pstr:publishnow", icon="send", style="success")])
+    rows.append([_btn(t("btn_schedule", lang), callback_data="pstr:schedule", icon="clock", style="success")])
     rows.append([_cancel(lang, "pstr:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -984,8 +984,8 @@ async def on_my_posts(cb: CallbackQuery, state: FSMContext) -> None:
 def _post_detail_kb(post_id: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn(t("poster_btn_post_inline", lang), switch_inline_query_current_chat=post_id, icon="send")],
-        [_btn(t("poster_btn_post_edit", lang), callback_data=f"pstr:postedit:{post_id}", icon="edit", style="success")],
-        [_btn(t("poster_btn_post_delete", lang), callback_data=f"pstr:postdel:{post_id}", icon="delete", style="danger")],
+        [_btn(t("btn_edit", lang), callback_data=f"pstr:postedit:{post_id}", icon="edit", style="success")],
+        [_btn(t("btn_delete_post", lang), callback_data=f"pstr:postdel:{post_id}", icon="delete", style="danger")],
         [_back(lang, "pstr:posts")],
     ])
 

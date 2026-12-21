@@ -25,13 +25,13 @@ from aiogram.exceptions import TelegramBadRequest
 
 from bot.routers import joinly_flow
 from bot.cache import get_admins_super, get_categories, get_icons
-from bot.constants import PAGE_SIZE
+from bot.constants import BOT_USERNAME, PAGE_SIZE
 from bot.context import get_language, get_lang
 from bot.languages import category_labels, localized_value
 from core.categories import categories_for
 from bot.callback_tokens import decode_slug, encode_slug
 from bot.formatting import plain_html, quote_html
-from bot.helpers import ack, answer, image_path, link_preview_options, localized_image_key, strip_html
+from bot.helpers import _link_preview_url, ack, answer, image_path, link_preview_options, localized_image_key, strip_html
 from bot.helpers import with_hidden_preview_link as _with_hidden_preview_link
 from bot.icons import CATEGORY_FALLBACKS, CATEGORY_ICONS, ICONS
 from bot.menu_owner import MenuOwnerMiddleware
@@ -88,7 +88,6 @@ _INLINE_RULE_RE = re.compile(r"^-(?:правило|правила|rules?)(?:\s+(
 router.callback_query.middleware(MenuOwnerMiddleware())
 logger = logging.getLogger(__name__)
 
-BOT_USERNAME = "exteraPluginsRobot"
 GITHUB_IMG_BASE_URL = "https://github.com/itsv1eds/exteraPluginsRobot/blob/main/img"
 
 
@@ -1271,6 +1270,7 @@ async def on_inline(query: InlineQuery) -> None:
             bot_username = str((await query.bot.me()).username or BOT_USERNAME)
         except Exception:
             bot_username = BOT_USERNAME
+        rules_preview_url = _link_preview_url(localized_image_key("rules", lang))
         rule_results = []
         for rule in load_rules():
             rule_id = str(rule.get("id") or "")
@@ -1295,10 +1295,16 @@ async def on_inline(query: InlineQuery) -> None:
                     id=f"rule:{rule_id}:{lang}",
                     title=title,
                     description=description,
+                    thumbnail_url=rules_preview_url or None,
                     input_message_content=InputTextMessageContent(
-                        message_text=short_html,
+                        message_text=_with_hidden_preview_link(short_html, rules_preview_url)
+                        if rules_preview_url
+                        else short_html,
                         parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
+                        disable_web_page_preview=not bool(rules_preview_url),
+                        link_preview_options=link_preview_options(url=rules_preview_url)
+                        if rules_preview_url
+                        else None,
                     ),
                     reply_markup=inline_rule_kb(bot_username, rule_id, lang),
                 )

@@ -84,3 +84,7 @@ class AdminFlow(StatesGroup):
     adding_rule_btn = State()
     adding_rule_short = State()
     adding_rule_body = State()
+    searching_cfeat = State()
+    adding_cfeat_client = State()
+    adding_cfeat_title = State()
+    adding_cfeat_link = State()

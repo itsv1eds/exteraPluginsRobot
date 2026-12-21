@@ -10,6 +10,7 @@ from bot.texts import t
 from bot.languages import LANGUAGE_FLAGS, LANGUAGE_NAMES, SUPPORTED_LANGUAGES, category_label
 from bot.services.reason_templates import reason_template_id, template_page, templates_allowed
 from bot.services.rules_store import RULE_LANGS, load_rules, rule_text
+from core.client_features import format_feature_title
 from core.request_store import get_request_by_callback_token, request_callback_token, request_deeplink_token
 from core.user_store import moderation_preferences
 
@@ -928,6 +929,7 @@ def admin_config_moderation_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn(t("admin_cfg_reject_templates", lang), callback_data="adm:rejtpl_cfg:reject", icon="file")],
         [_btn(t("admin_btn_rules", lang), callback_data="adm:rules:0", icon="file")],
+        [_btn(t("admin_btn_client_features", lang), callback_data="adm:cfeat:0", icon="catalog")],
         [
             _btn(t("admin_cfg_moderation_forum_chat_id", lang), callback_data="adm:config:moderation.forum_chat_id", icon="requests"),
             _btn(t("admin_cfg_moderation_forum_topic_id", lang), callback_data="adm:config:moderation.forum_topic_id", icon="file"),
@@ -1043,7 +1045,7 @@ def admin_banned_kb(
         rows.append(
             [
                 _btn(label, callback_data=f"adm:user_info:{user_id}", icon="profile"),
-                _btn(t("kb_admin_unban", lang), callback_data=f"adm:unban:{user_id}", icon="yes"),
+                _btn(t("kb_appeal_unban", lang), callback_data=f"adm:unban:{user_id}", icon="yes"),
             ]
         )
 
@@ -1136,7 +1138,7 @@ def moderation_vote_kb(request_id: str, yes_count: int = 0, no_count: int = 0, l
 def moderation_delete_kb(request_id: str, lang: str = "ru") -> InlineKeyboardMarkup:
     token = request_callback_token(request_id)
     return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(t("admin_submit_delete", lang), callback_data=f"adm:delete:{token}", icon="delete", style="danger")],
+        [_btn(t("btn_delete", lang), callback_data=f"adm:delete:{token}", icon="delete", style="danger")],
     ])
 
 
@@ -1158,7 +1160,7 @@ def dialog_author_reply_kb(request_id: str, author_id: int, lang: str = "ru") ->
 
 def dialog_reply_confirm_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
-        _btn(t("dialog_reply_send", lang), callback_data="dlg:reply:send", icon="send", style="success"),
+        _btn(t("btn_send", lang), callback_data="dlg:reply:send", icon="send", style="success"),
         _cancel(lang, "dlg:reply:cancel"),
     ]])
 
@@ -1407,7 +1409,52 @@ def admin_rules_item_kb(rule_id: str, lang: str = "ru", edit_lang: str = "ru") -
         ],
         [
             _btn(t("admin_rules_edit_body", lang), callback_data=f"adm:rules:edit:body:{rule_id}", icon="edit"),
-            _btn(t("admin_rules_delete_btn", lang), callback_data=f"adm:rules:del:{rule_id}", icon="delete", style="danger"),
+            _btn(t("btn_delete", lang), callback_data=f"adm:rules:del:{rule_id}", icon="delete", style="danger"),
+        ],
+        [_back(lang, "adm:cancel")],
+    ])
+
+
+def admin_cfeat_list_kb(
+    items: list[dict],
+    page: int,
+    total_pages: int,
+    lang: str = "ru",
+    pager_prefix: str = "adm:cfeat",
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            _btn(
+                f"[{item['client']}] {format_feature_title(item, lang)}"[:60],
+                callback_data=f"adm:cfeat:view:{item['id']}",
+                icon="catalog",
+            )
+        ]
+        for item in items
+    ]
+    if total_pages > 1:
+        _add_pager(rows, page, total_pages, pager_prefix)
+    rows.append([
+        _btn(t("admin_cfeat_add_btn", lang), callback_data="adm:cfeat:add", icon="add"),
+        _btn(t("btn_search", lang), callback_data="adm:cfeat:search", icon="search"),
+    ])
+    rows.append([_back(lang, "adm:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_cfeat_item_kb(feature_id: str, lang: str = "ru") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn(t("btn_delete", lang), callback_data=f"adm:cfeat:del:{feature_id}", icon="delete", style="danger")],
+        [_back(lang, "adm:cancel")],
+    ])
+
+
+def admin_cfeat_client_kb(lang: str = "ru") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            _btn("exteraGram", callback_data="adm:cfeat:client:exteraGram"),
+            _btn("AyuGram", callback_data="adm:cfeat:client:AyuGram"),
+            _btn("Telegram", callback_data="adm:cfeat:client:Telegram"),
         ],
         [_back(lang, "adm:cancel")],
     ])
@@ -1447,7 +1494,7 @@ def moderation_appeal_kb(request_id: str, yes_count: int = 0, no_count: int = 0,
 
 def banned_appeal_kb(lang: str = "ru") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [_btn(t("kb_appeal_submit", lang), callback_data="appeal:start", icon="edit")],
+        [_btn(t("kb_submit_appeal", lang), callback_data="appeal:start", icon="edit")],
     ])
 
 

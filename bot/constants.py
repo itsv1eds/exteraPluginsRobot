@@ -1,3 +1,4 @@
+BOT_USERNAME = "exteraPluginsRobot"
 PAGE_SIZE = 8
 RULE_READ_SECONDS = 30
 

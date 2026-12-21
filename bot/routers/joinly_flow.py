@@ -288,7 +288,7 @@ def _settings_kb(chat_id: int, lang: str) -> InlineKeyboardMarkup:
     welcome_enabled = bool(_get_setting(chat_id, "WelcomeEnabled"))
     post_guard_enabled = bool(_get_setting(chat_id, "PostGuardEnabled"))
     reaction_emoji = str(_get_setting(chat_id, "JoinReactionEmoji") or "").strip()
-    welcome_label = f"{t('join_btn_welcome', lang)}: {_onoff(welcome_enabled, lang)}"
+    welcome_label = f"{t('join_btn_welcome_toggle', lang)}: {_onoff(welcome_enabled, lang)}"
     enabled_label = f"{t('join_btn_enabled', lang)}: {_onoff(enabled, lang)}"
     ban_label = f"{t('join_btn_ban_on_join', lang)}: {_onoff(ban, lang)}"
     cleanup_label = f"{t('join_btn_service_cleanup', lang)}: {_onoff(cleanup, lang)}"
@@ -325,7 +325,7 @@ def _panel_kb_welcome(chat_id: int, lang: str) -> InlineKeyboardMarkup:
             [_btn(welcome_toggle_label, callback_data="join:welcome_toggle", icon=_status_icon(welcome_enabled), style=_status_style(welcome_enabled))],
             *_welcome_mode_rows(chat_id, lang, "join:welcome_mode:"),
             [_btn(t("join_welcome_preview", lang), callback_data="join:welcome_preview", icon="search")],
-            [_btn(t("join_btn_edit", lang), callback_data="join:welcome_edit", icon="edit")],
+            [_btn(t("btn_edit", lang), callback_data="join:welcome_edit", icon="edit")],
             [_btn(t("join_welcome_community_preset", lang), callback_data="join:welcome_preset", icon="file")],
             [_back(lang, "join:back")],
         ]
@@ -529,7 +529,7 @@ def _panel_kb_post_permissions(chat_id: int, lang: str) -> InlineKeyboardMarkup:
 def _panel_kb_reaction(lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [_btn(t("join_btn_edit", lang), callback_data="join:reaction_edit", icon="edit")],
+            [_btn(t("btn_edit", lang), callback_data="join:reaction_edit", icon="edit")],
             [_back(lang, "join:back")],
         ]
     )

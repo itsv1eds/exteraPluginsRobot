@@ -1058,7 +1058,7 @@ async def _render_rules_gate_list(target, state: FSMContext, lang: str) -> None:
             seconds=RULE_READ_SECONDS,
             checklist=checklist,
         )
-    await answer(target, text, rules_gate_list_kb(read_ids, lang), None)
+    await answer(target, text, rules_gate_list_kb(read_ids, lang), "rules")
 
 
 async def _render_rules_gate_item(
@@ -1087,7 +1087,7 @@ async def _render_rules_gate_item(
     else:
         hint = t("rules_gate_wait_hint_last", lang, seconds=RULE_READ_SECONDS)
     text = f"{header}\n\n{body}\n\n{hint}"
-    await answer(cb, text, rules_gate_item_kb(rule_id, has_next, unlocked, RULE_READ_SECONDS, lang), None)
+    await answer(cb, text, rules_gate_item_kb(rule_id, has_next, unlocked, RULE_READ_SECONDS, lang), "rules")
 
 
 def _schedule_rule_unlock(

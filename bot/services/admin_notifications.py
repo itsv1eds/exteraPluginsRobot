@@ -237,7 +237,7 @@ async def send_review_notification(
             reply_markup=admin_review_kb(
                 request_id,
                 user_id,
-                submit_label=t("admin_submit_delete", "ru") if request_type == "delete" else None,
+                submit_label=t("btn_delete", "ru") if request_type == "delete" else None,
                 submit_callback=f"adm:delete:{request_id}" if request_type == "delete" else None,
                 allow_publish=can_delete,
                 allow_vote=request_type != "delete",
@@ -353,7 +353,7 @@ async def refresh_admin_notify_messages(bot, entry: dict) -> None:
     request_type = str(entry.get("type") or "new")
     media_count = _comment_media_count(entry)
     superadmins = set(get_admins_super())
-    submit_label = t("admin_submit_delete", "ru") if request_type == "delete" else None
+    submit_label = t("btn_delete", "ru") if request_type == "delete" else None
     submit_callback = f"adm:delete:{request_id}" if request_type == "delete" else None
     allow_vote = request_type != "delete"
     semaphore = asyncio.Semaphore(4)
@@ -543,7 +543,7 @@ async def notify_superadmins_if_threshold(bot, entry: dict) -> None:
                     else admin_review_kb(
                         request_id,
                         0,
-                        submit_label=t("admin_submit_delete", lang) if request_type == "delete" else None,
+                        submit_label=t("btn_delete", lang) if request_type == "delete" else None,
                         submit_callback=f"adm:delete:{request_id}" if request_type == "delete" else None,
                         lang=lang,
                         allow_vote=request_type != "delete",

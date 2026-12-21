@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
+from bot.constants import BOT_USERNAME
 from bot.formatting import plain_html, telegram_html
 from bot.languages import SUPPORTED_LANGUAGES, localized_value, normalize_language
 from core.client_features import format_feature_link, format_feature_title
@@ -117,6 +118,46 @@ for _kind in _TRANSLATIONS["ru"]:
         for _value in _bundle.values():
             BUILTIN_TRANSLATIONS[_value] = _bundle
 _KNOWN_BUILTIN_REASONS = set(BUILTIN_TRANSLATIONS)
+
+_LIST_PREFIX_RE = re.compile(r"^(\s*(?:(?:\d+[.)]|[•*\-])\s+)?)")
+_SEP_SPLIT_RE = re.compile(r"(?:\s*[-—]|:(?!//))")
+_RULE_REFERENCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("forbidden_harm", re.compile(r"(?:Пп?\.\s*1\.1\s*[-–]\s*1\.[25]|Rules?\s*1\.1\s*[-–]\s*1\.[25]|规则\s*1\.1\s*[-–]\s*1\.[25])(?=\s*[-—:])", re.IGNORECASE)),
+    ("hidden_code", re.compile(r"(?:П\.\s*1\.3|Rule\s*1\.3|规则\s*1\.3)(?=\s*[-—:])", re.IGNORECASE)),
+    ("fake_trust", re.compile(r"(?:Пп?\.\s*1\.4\s*[-–]\s*1\.5|Rules?\s*1\.4\s*[-–]\s*1\.5|规则\s*1\.4\s*[-–]\s*1\.5)(?=\s*[-—:])", re.IGNORECASE)),
+    ("usefulness_duplicates", re.compile(r"(?:П\.\s*2\.[124]|Rule\s*2\.[124]|规则\s*2\.[124]|Оценка полезности|Usefulness review|Оцінка корисності|实用性评估)(?=\s*[-—:])", re.IGNORECASE)),
+    ("quality_ai", re.compile(r"(?:П\.\s*2\.[35]|Rule\s*2\.[35]|规则\s*2\.[35])(?=\s*[-—:])", re.IGNORECASE)),
+    ("forks", re.compile(r"(?:Раздел\s*3|Section\s*3|Розділ\s*3|第\s*3\s*节)(?=\s*[-—:])", re.IGNORECASE)),
+    ("tech_moderation", re.compile(r"(?:Требования к обновлению|Update requirements|Вимоги до оновлення|更新要求)(?=\s*[-—:])", re.IGNORECASE)),
+)
+
+
+def linkify_rule_references(text: str, bot_username: str | None = None) -> str:
+    if not text:
+        return text
+    username = (bot_username or BOT_USERNAME or "").lstrip("@").strip()
+    if not username:
+        return text
+    escaped_username = html.escape(username, quote=True)
+    out: list[str] = []
+    for line in text.split("\n"):
+        prefix_match = _LIST_PREFIX_RE.match(line)
+        prefix = prefix_match.group(1) if prefix_match else ""
+        body = line[len(prefix):]
+        head_before_sep = _SEP_SPLIT_RE.split(body, maxsplit=1)[0]
+        if line.lstrip().lower().startswith("<a ") or body.lstrip().lower().startswith("<a ") or "start=rule_" in head_before_sep:
+            out.append(line)
+            continue
+        replaced = line
+        for rule_id, pattern in _RULE_REFERENCE_PATTERNS:
+            match = pattern.match(body)
+            if match:
+                label = match.group(0)
+                href = f"https://t.me/{escaped_username}?start=rule_{rule_id}"
+                replaced = f'{prefix}<a href="{href}">{label}</a>{body[match.end():]}'
+                break
+        out.append(replaced)
+    return "\n".join(out)
 
 
 def localize_reason(value: str, lang: str = "ru") -> str:

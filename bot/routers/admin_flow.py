@@ -93,6 +93,9 @@ from bot.keyboards import (
     admin_reject_kb,
     admin_reject_templates_kb,
     admin_reject_templates_cfg_kb,
+    admin_cfeat_client_kb,
+    admin_cfeat_item_kb,
+    admin_cfeat_list_kb,
     admin_rules_item_kb,
     admin_rules_list_kb,
     admin_confirm_delete_plugin_kb,
@@ -165,7 +168,13 @@ from bot.states import AdminFlow
 from bot.icons import emoji_html
 from bot.texts import TEXTS, t
 from core.catalog import find_plugin_by_slug, list_published_plugins, search_plugins_ranked
-from core.client_features import list_client_features, search_client_features
+from core.client_features import (
+    add_client_feature,
+    delete_client_feature,
+    get_client_feature,
+    list_client_features,
+    search_client_features,
+)
 from core.request_store import (
     acquire_request_lock as _acquire_request_lock,
     release_request_lock as _release_request_lock,
@@ -204,7 +213,7 @@ async def _open_admin_category_picker(cb: CallbackQuery, state: FSMContext, pref
         "state": await state.get_state(),
     }
     await state.update_data(category_selection=picker, edit_field="category", **category_fields(selected))
-    sent = await answer(cb, _tr(cb, "admin_choose_category"), draft_category_kb(prefix, get_categories(), _lang_for(cb), selected), None)
+    sent = await answer(cb, _tr(cb, "choose_category"), draft_category_kb(prefix, get_categories(), _lang_for(cb), selected), None)
     picker["message_id"] = sent.message_id if sent else None
     picker["chat_id"] = sent.chat.id if sent else None
     await state.update_data(category_selection=picker)
@@ -759,7 +768,7 @@ async def _render_scheduled_post_view(target: CallbackQuery | Message, state: FS
 
 
 _PAGINATED_TOKEN_RE = re.compile(
-    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|auditlog|rejapp|rules|audit(?::[a-z]+)?)):\d+$"
+    r"^(adm:(?:queue:[a-z_]+|vtemplates:[a-z_]+|updates|scheduled|scheduled_posts|banned|broadcast_history|auditlog|rejapp|rules|cfeat|audit(?::[a-z]+)?)):\d+$"
 )
 
 
@@ -774,6 +783,8 @@ def _nav_family(token: str) -> str:
         return "adm:rejtpl_cfg"
     if token.startswith("adm:rules:view:"):
         return "adm:rules:view"
+    if token.startswith("adm:cfeat:view:"):
+        return "adm:cfeat:view"
     match = _PAGINATED_TOKEN_RE.match(token or "")
     return match.group(1) if match else token
 
@@ -803,6 +814,8 @@ _TRANSIENT_ADMIN_STATES = {
     "AdminFlow:entering_duplicate_query", "AdminFlow:searching_plugin",
     "AdminFlow:editing_rule_field", "AdminFlow:adding_rule_btn",
     "AdminFlow:adding_rule_short", "AdminFlow:adding_rule_body",
+    "AdminFlow:searching_cfeat", "AdminFlow:adding_cfeat_client",
+    "AdminFlow:adding_cfeat_title", "AdminFlow:adding_cfeat_link",
 }
 
 
@@ -1494,7 +1507,7 @@ async def _render_review(
         is_delete = entry.get("type") == "delete"
         kb = admin_review_kb(
             request_id, payload.get("user_id", 0), lang=lang,
-            submit_label=_tr(target, "admin_submit_delete") if is_delete else None,
+            submit_label=_tr(target, "btn_delete") if is_delete else None,
             submit_callback=f"adm:delete:{request_id}" if is_delete else None,
             allow_publish=is_super and actionable,
             allow_vote=can_accept_vote(entry),
@@ -1516,7 +1529,7 @@ def _public_vote_query(entry: dict | None) -> str | None:
 
 _SUPER_ONLY_NAV_PREFIXES = (
     "adm:config", "adm:broadcast", "adm:stats", "adm:modstats", "adm:banned", "adm:blocklist", "adm:backup",
-    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq", "adm:rules",
+    "adm:maint", "adm:audit", "adm:auditlog", "adm:rejreq", "adm:rules", "adm:cfeat",
     "adm:edit_plugins", "adm:link_author", "adm:icons", "adm:pack", "adm:prepublish:",
 )
 
@@ -1629,6 +1642,12 @@ async def _render_nav_token(cb: CallbackQuery, state: FSMContext, token: str) ->
         parts = token.split(":")
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         await _render_admin_rules_list(cb, state, page)
+    elif token.startswith("adm:cfeat:view:"):
+        await _render_admin_cfeat_item(cb, state, token.split(":", 3)[3])
+    elif token.startswith("adm:cfeat:"):
+        parts = token.split(":")
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        await _render_admin_cfeat_list(cb, state, page)
     elif token.startswith("adm:banned:"):
         parts = token.split(":")
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -2263,7 +2282,7 @@ async def _show_catalog_editor(target: CallbackQuery | Message, state: FSMContex
         draft_text,
         draft_edit_kb(
             "adm_edit",
-            _tr(target, "admin_submit_update"),
+            _tr(target, "btn_update"),
             include_back=True,
             include_file=True,
             include_delete=True,
@@ -2328,6 +2347,10 @@ async def on_cancel(cb: CallbackQuery, state: FSMContext) -> None:
         admin_rule_edit_field=None,
         new_rule_btn=None,
         new_rule_short=None,
+        admin_cfeat_search_query=None,
+        new_cfeat_client=None,
+        new_cfeat_title_ru=None,
+        new_cfeat_title_en=None,
     )
     if (
         current in _TRANSIENT_ADMIN_STATES
@@ -3190,7 +3213,7 @@ async def _send_admin_post(cb: CallbackQuery, state: FSMContext) -> None:
     await _reset_menu_navigation(state)
     await answer(
         cb,
-        _tr(cb, "admin_post_sent", link=result.get("link", "")),
+        _tr(cb, "admin_publish_done", link=result.get("link", "")),
         admin_menu_kb(_admin_menu_role(cb), lang=lang),
         "admin",
     )
@@ -4103,7 +4126,7 @@ async def on_admin_moderation_person(cb: CallbackQuery, state: FSMContext) -> No
                 cb,
                 "admin_moderation_stats_vote",
                 request=plain_html(event.get("request_name") or event.get("request_id") or "—"),
-                reason=plain_html(reason_templates.localize_reason(event.get("reason") or "—", lang)),
+                reason=strip_blockquote_tags(telegram_html(reason_templates.linkify_rule_references(reason_templates.localize_reason(event.get("reason") or "—", lang)))),
             ))
     lines.append(_tr(cb, "admin_moderation_stats_decisions"))
     if not moderator["decisions"]:
@@ -4726,7 +4749,7 @@ async def on_admin_unban(cb: CallbackQuery, state: FSMContext) -> None:
     user_id = int(cb.data.split(":")[2])
     unban_user(user_id)
     add_audit_event("moderation.unban", actor_id=_actor_id(cb), actor=_admin_actor_label(cb), details={"user_id": user_id})
-    await cb.answer(_tr(cb, "admin_user_unbanned"), show_alert=True)
+    await cb.answer(_tr(cb, "appeal_done_unban"), show_alert=True)
 
     banned = get_banned_users()
     if banned:
@@ -5159,7 +5182,7 @@ async def on_admin_back_review(cb: CallbackQuery, state: FSMContext) -> None:
         kb = admin_review_kb(
             request_id,
             user_id,
-            submit_label=_tr(cb, "admin_submit_delete"),
+            submit_label=_tr(cb, "btn_delete"),
             submit_callback=f"adm:delete:{request_id}",
             lang=lang,
             allow_publish=_is_super_admin(cb),
@@ -5202,7 +5225,7 @@ async def _render_publish_editor(target: CallbackQuery | Message, state: FSMCont
     else:
         not_before = _publish_not_before_dt_utc(entry)
         kb = draft_edit_kb(
-            "adm", t("admin_submit_publish", lang), include_back=True,
+            "adm", t("btn_publish", lang), include_back=True,
             include_file=can_edit_request(entry), include_schedule=_can_schedule_request(entry),
             include_force_publish=bool(not_before and not_before > datetime.now(timezone.utc)),
             checked_on_set=bool(str(payload.get("checked_on") or "").strip()), lang=lang,
@@ -5270,7 +5293,7 @@ async def on_admin_draft_edit(cb: CallbackQuery, state: FSMContext) -> None:
             draft_text,
             draft_edit_kb(
                 "adm",
-                _tr(cb, "admin_submit_publish"),
+                _tr(cb, "btn_publish"),
                 include_back=True,
                 include_file=True,
                 include_schedule=include_schedule,
@@ -5339,7 +5362,7 @@ async def on_admin_catalog_edit(cb: CallbackQuery, state: FSMContext) -> None:
         await answer(
             cb,
             draft_text,
-            draft_edit_kb("adm_edit", _tr(cb, "admin_submit_update"), include_back=True, include_file=True, lang=lang),
+            draft_edit_kb("adm_edit", _tr(cb, "btn_update"), include_back=True, include_file=True, lang=lang),
             "profile",
         )
         await ack(cb)
@@ -5507,7 +5530,7 @@ async def on_admin_catalog_submit(cb: CallbackQuery, state: FSMContext) -> None:
 
     message_id = plugin_entry.get("channel_message", {}).get("message_id")
     if not message_id:
-        await cb.answer(_tr(cb, "admin_channel_message_missing"), show_alert=True)
+        await cb.answer(_tr(cb, "admin_channel_message_not_found"), show_alert=True)
         return
 
     if not categories_for(payload):
@@ -5584,7 +5607,7 @@ async def on_admin_draft_category(cb: CallbackQuery, state: FSMContext) -> None:
             _render_request_draft(entry, lang=_lang_for(cb)),
             draft_edit_kb(
                 "adm",
-                _tr(cb, "admin_submit_publish"),
+                _tr(cb, "btn_publish"),
                 include_back=True,
                 include_file=True,
                 include_schedule=include_schedule,
@@ -5608,7 +5631,7 @@ async def on_admin_draft_back(cb: CallbackQuery, state: FSMContext) -> None:
         entry = get_request_by_id(data.get("current_request"))
         await state.set_state(AdminFlow.reviewing)
         await answer(cb, _render_request_draft(entry, lang=_lang_for(cb)), draft_edit_kb(
-            "adm", _tr(cb, "admin_submit_publish"), include_back=True, include_file=True,
+            "adm", _tr(cb, "btn_publish"), include_back=True, include_file=True,
             include_schedule=_can_schedule_request(entry), lang=_lang_for(cb),
         ))
         await ack(cb)
@@ -5873,6 +5896,16 @@ def _schedule_decision_cleanup(bot, entry: dict, decision_text: str, actor: str)
     spawn_background(finish())
 
 
+async def _resolve_bot_username(bot) -> str:
+    try:
+        username = getattr(await bot.me(), "username", None)
+    except Exception:
+        username = None
+    if isinstance(username, str) and username.strip():
+        return username.strip()
+    return BOT_USERNAME
+
+
 async def _finalize_rejection(
     bot,
     actor_target: CallbackQuery | Message,
@@ -5902,7 +5935,13 @@ async def _finalize_rejection(
     author_lang = get_lang(user_id)
     item = payload.get("plugin") or payload.get("icon") or {}
     plugin_name = plain_html(item.get("name") or "—")
-    reason = strip_blockquote_tags(reason_templates.localize_reason(comment, author_lang)) or "—"
+    bot_username = await _resolve_bot_username(bot)
+    reason = strip_blockquote_tags(
+        reason_templates.linkify_rule_references(
+            reason_templates.localize_reason(comment, author_lang),
+            bot_username=bot_username,
+        )
+    ) or "—"
     notify_text = t("notify_rejected", author_lang, name=plugin_name, comment=reason)
     if show_votes:
         reasons = rejection_reasons(entry, lang=author_lang)
@@ -6473,7 +6512,7 @@ async def on_admin_rules_edit_input(message: Message, state: FSMContext) -> None
     lang = _lang_for(message)
     raw_plain = (message.text or "").strip()
     if not raw_plain:
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     data = await state.get_data()
     rule_id = str(data.get("admin_rule_edit_id") or "")
@@ -6486,7 +6525,7 @@ async def on_admin_rules_edit_input(message: Message, state: FSMContext) -> None
     else:
         value = _extract_rule_html_input(message)
     if not value:
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     updated = update_rule_field(rule_id, edit_lang, field, value)
     await state.update_data(admin_rule_edit_id=None, admin_rule_edit_field=None)
@@ -6515,7 +6554,7 @@ async def on_admin_rules_add_btn(message: Message, state: FSMContext) -> None:
         return
     raw_plain = " ".join((message.text or "").split())[:64].strip()
     if not raw_plain:
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     lang = _lang_for(message)
     await state.update_data(new_rule_btn=raw_plain)
@@ -6528,11 +6567,11 @@ async def on_admin_rules_add_short(message: Message, state: FSMContext) -> None:
     if not _is_super_admin(message):
         return
     if not (message.text or "").strip():
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     value = _extract_rule_html_input(message)
     if not value:
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     lang = _lang_for(message)
     await state.update_data(new_rule_short=value)
@@ -6545,11 +6584,11 @@ async def on_admin_rules_add_body(message: Message, state: FSMContext) -> None:
     if not _is_super_admin(message):
         return
     if not (message.text or "").strip():
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     body_val = _extract_rule_html_input(message)
     if not body_val:
-        await message.answer(_tr(message, "admin_rules_invalid_empty"))
+        await message.answer(_tr(message, "admin_invalid_empty"))
         return
     lang = _lang_for(message)
     data = await state.get_data()
@@ -6606,6 +6645,259 @@ async def on_admin_rules_restore(cb: CallbackQuery, state: FSMContext) -> None:
     restore_default_rules()
     await ack(cb, _tr(cb, "admin_rules_restored"))
     await _render_admin_rules_list(cb, state, page=0)
+
+
+_ADMIN_CFEAT_PAGE_SIZE = 8
+
+
+async def _render_admin_cfeat_list(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    page: int = 0,
+    query: str = "",
+    notice: str = "",
+) -> None:
+    lang = _lang_for(target)
+    clean_query = (query or "").strip()
+    if clean_query:
+        all_hits = search_client_features(clean_query, limit=80)
+        total = len(all_hits)
+        total_pages = max(1, math.ceil(total / _ADMIN_CFEAT_PAGE_SIZE))
+        page = max(0, min(page, total_pages - 1))
+        start = page * _ADMIN_CFEAT_PAGE_SIZE
+        items = all_hits[start : start + _ADMIN_CFEAT_PAGE_SIZE]
+        escaped_query = html.escape(clean_query)
+        body = (
+            _tr(target, "admin_cfeat_search_title", query=escaped_query, count=total)
+            if total
+            else _tr(target, "admin_cfeat_search_empty", query=escaped_query)
+        )
+        pager_prefix = "adm:cfeat:sp"
+    else:
+        items, total = list_client_features(
+            offset=page * _ADMIN_CFEAT_PAGE_SIZE,
+            limit=_ADMIN_CFEAT_PAGE_SIZE,
+        )
+        total_pages = max(1, math.ceil(total / _ADMIN_CFEAT_PAGE_SIZE))
+        if page >= total_pages:
+            page = total_pages - 1
+            items, total = list_client_features(
+                offset=page * _ADMIN_CFEAT_PAGE_SIZE,
+                limit=_ADMIN_CFEAT_PAGE_SIZE,
+            )
+        body = _tr(target, "admin_cfeat_title", count=total) if total else _tr(target, "admin_cfeat_empty")
+        pager_prefix = "adm:cfeat"
+    text = f"{notice}\n\n{body}" if notice else body
+    await state.set_state(AdminFlow.menu)
+    await state.update_data(admin_cfeat_page=page, admin_cfeat_search_query=clean_query or None)
+    await answer(
+        target,
+        text,
+        admin_cfeat_list_kb(items, page, total_pages, lang=lang, pager_prefix=pager_prefix),
+        "admin",
+    )
+
+
+async def _render_admin_cfeat_item(
+    target: CallbackQuery | Message,
+    state: FSMContext,
+    feature_id: str,
+    notice: str = "",
+) -> None:
+    lang = _lang_for(target)
+    item = get_client_feature(feature_id)
+    if not item:
+        if isinstance(target, CallbackQuery):
+            await target.answer(_tr(target, "admin_cfeat_not_found"), show_alert=True)
+        else:
+            await _render_admin_cfeat_list(target, state, 0, notice=_tr(target, "admin_cfeat_not_found"))
+        return
+    raw_link = (item.get("link") or "").strip()
+    link_text = html.escape(raw_link) if raw_link else _tr(target, "admin_cfeat_no_link")
+    body = t(
+        "admin_cfeat_item_view",
+        lang,
+        client=html.escape(str(item.get("client") or "")),
+        id=html.escape(str(item.get("id") or "")),
+        title_ru=html.escape(str(item.get("title_ru") or "")),
+        title_en=html.escape(str(item.get("title_en") or "")),
+        link=link_text,
+    )
+    text = f"{notice}\n\n{body}" if notice else body
+    await state.set_state(AdminFlow.menu)
+    await answer(target, text, admin_cfeat_item_kb(feature_id, lang=lang), "admin")
+
+
+@router.callback_query(F.data.regexp(r"^adm:cfeat:\d+$"))
+async def on_admin_cfeat(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    page = int((cb.data or "adm:cfeat:0").split(":")[2])
+    await state.update_data(admin_cfeat_search_query=None)
+    await _nav_push(state, f"adm:cfeat:{page}")
+    await _render_admin_cfeat_list(cb, state, page)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^adm:cfeat:sp:\d+$"))
+async def on_admin_cfeat_search_page(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    page = int((cb.data or "adm:cfeat:sp:0").split(":")[3])
+    data = await state.get_data()
+    query = str(data.get("admin_cfeat_search_query") or "").strip()
+    await _render_admin_cfeat_list(cb, state, page=page, query=query)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^adm:cfeat:view:[a-zA-Z0-9_.-]+$"))
+async def on_admin_cfeat_view(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    feature_id = (cb.data or "").split(":", 3)[3]
+    if not get_client_feature(feature_id):
+        await cb.answer(_tr(cb, "admin_cfeat_not_found"), show_alert=True)
+        return
+    await _nav_push(state, f"adm:cfeat:view:{feature_id}")
+    await _render_admin_cfeat_item(cb, state, feature_id)
+    await ack(cb)
+
+
+@router.callback_query(F.data == "adm:cfeat:search")
+async def on_admin_cfeat_search(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    lang = _lang_for(cb)
+    await state.set_state(AdminFlow.searching_cfeat)
+    await answer(cb, _tr(cb, "admin_cfeat_search_prompt"), admin_cancel_kb(lang), "admin")
+    await ack(cb)
+
+
+@router.message(AdminFlow.searching_cfeat)
+async def on_admin_cfeat_search_input(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    query = (message.text or "").strip()
+    if not query:
+        await message.answer(_tr(message, "admin_invalid_empty"))
+        return
+    await state.set_state(AdminFlow.menu)
+    await _render_admin_cfeat_list(message, state, page=0, query=query)
+
+
+@router.callback_query(F.data == "adm:cfeat:add")
+async def on_admin_cfeat_add(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    lang = _lang_for(cb)
+    await state.update_data(new_cfeat_client=None, new_cfeat_title_ru=None, new_cfeat_title_en=None)
+    await state.set_state(AdminFlow.adding_cfeat_client)
+    await answer(cb, _tr(cb, "admin_cfeat_add_client"), admin_cfeat_client_kb(lang), "admin")
+    await ack(cb)
+
+
+@router.callback_query(
+    AdminFlow.adding_cfeat_client,
+    F.data.regexp(r"^adm:cfeat:client:(exteraGram|AyuGram|Telegram)$"),
+)
+async def on_admin_cfeat_add_client(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    client = (cb.data or "").split(":", 3)[3]
+    lang = _lang_for(cb)
+    await state.update_data(new_cfeat_client=client)
+    await state.set_state(AdminFlow.adding_cfeat_title)
+    await answer(cb, _tr(cb, "admin_cfeat_add_title", client=html.escape(client)), admin_cancel_kb(lang), "admin")
+    await ack(cb)
+
+
+@router.message(AdminFlow.adding_cfeat_title)
+async def on_admin_cfeat_add_title(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer(_tr(message, "admin_invalid_empty"))
+        return
+    if "|" in raw:
+        left, right = (part.strip() for part in raw.split("|", 1))
+        if not left and not right:
+            await message.answer(_tr(message, "admin_invalid_empty"))
+            return
+        title_ru = left or right
+        title_en = right or left
+    else:
+        title_ru = raw
+        title_en = raw
+    lang = _lang_for(message)
+    data = await state.get_data()
+    client = str(data.get("new_cfeat_client") or "").strip()
+    if not client:
+        await state.update_data(new_cfeat_client=None, new_cfeat_title_ru=None, new_cfeat_title_en=None)
+        await state.set_state(AdminFlow.adding_cfeat_client)
+        await answer(message, _tr(message, "admin_cfeat_add_client"), admin_cfeat_client_kb(lang), "admin")
+        return
+    await state.update_data(new_cfeat_title_ru=title_ru, new_cfeat_title_en=title_en)
+    await state.set_state(AdminFlow.adding_cfeat_link)
+    display_title = title_ru if lang in ("ru", "ua") else title_en
+    await answer(
+        message,
+        _tr(message, "admin_cfeat_add_link", client=html.escape(client), title=html.escape(display_title)),
+        admin_cancel_kb(lang),
+        "admin",
+    )
+
+
+@router.message(AdminFlow.adding_cfeat_link)
+async def on_admin_cfeat_add_link(message: Message, state: FSMContext) -> None:
+    if not _is_super_admin(message):
+        return
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer(_tr(message, "admin_invalid_empty"))
+        return
+    link = "" if raw == "-" else raw
+    lang = _lang_for(message)
+    data = await state.get_data()
+    client = str(data.get("new_cfeat_client") or "").strip()
+    title_ru = str(data.get("new_cfeat_title_ru") or "").strip()
+    title_en = str(data.get("new_cfeat_title_en") or "").strip()
+    if not client or not (title_ru or title_en):
+        await state.update_data(new_cfeat_client=None, new_cfeat_title_ru=None, new_cfeat_title_en=None)
+        await state.set_state(AdminFlow.adding_cfeat_client)
+        await answer(message, _tr(message, "admin_cfeat_add_client"), admin_cfeat_client_kb(lang), "admin")
+        return
+    created = add_client_feature(client=client, title_ru=title_ru, title_en=title_en, link=link)
+    await state.update_data(new_cfeat_client=None, new_cfeat_title_ru=None, new_cfeat_title_en=None)
+    await state.set_state(AdminFlow.menu)
+    await _nav_push(state, f"adm:cfeat:view:{created['id']}")
+    await _render_admin_cfeat_item(message, state, created["id"], notice=_tr(message, "admin_cfeat_added"))
+
+
+@router.callback_query(F.data.regexp(r"^adm:cfeat:del:[a-zA-Z0-9_.-]+$"))
+async def on_admin_cfeat_del(cb: CallbackQuery, state: FSMContext) -> None:
+    if not _is_super_admin(cb):
+        await cb.answer(_tr(cb, "admin_denied"), show_alert=True)
+        return
+    feature_id = (cb.data or "").split(":", 3)[3]
+    deleted = delete_client_feature(feature_id)
+    data = await state.get_data()
+    stack = list(data.get(_NAV_STACK_KEY) or []) if isinstance(data.get(_NAV_STACK_KEY), list) else []
+    while stack and str(stack[-1]).startswith("adm:cfeat:view:"):
+        stack.pop()
+    if stack:
+        await state.update_data(**{_NAV_STACK_KEY: stack})
+    if deleted:
+        await ack(cb, _tr(cb, "admin_cfeat_deleted"))
+    else:
+        await ack(cb, _tr(cb, "admin_cfeat_not_found"))
+    await _render_admin_cfeat_list(cb, state, page=0)
 
 
 async def _template_request(cb: CallbackQuery, request_token: str | None = None) -> dict | None:
@@ -7251,7 +7543,13 @@ async def _notify_author_rework(bot, entry: dict, comment: str) -> None:
     request_id = str(entry["id"])
     author_lang = get_lang(user_id)
     item = payload.get("plugin") or payload.get("icon") or {}
-    reason = telegram_html(reason_templates.localize_reason(strip_blockquote_tags(comment), author_lang)) or "—"
+    bot_username = await _resolve_bot_username(bot)
+    reason = telegram_html(
+        reason_templates.linkify_rule_references(
+            reason_templates.localize_reason(strip_blockquote_tags(comment), author_lang),
+            bot_username=bot_username,
+        )
+    ) or "—"
     text = with_author_vote_summary(
         t("notify_rework", author_lang, name=plain_html(item.get("name") or "—"), comment=reason),
         entry, author_lang,

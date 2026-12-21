@@ -18,6 +18,7 @@ from bot.services.file_storage import file_fingerprint
 from bot.services.moderation import previous_rounds_text, send_media_group, vote_summary
 from bot.services.plugin_files import send_plugin_document
 from bot.services.publish import _cached_publish_file
+from bot.services.reason_templates import linkify_rule_references
 from bot.services.request_context import author_context, forum_request_text_and_file
 from core import archive_log
 from core.plugin_formats import payload_extension, plugin_extension
@@ -154,7 +155,7 @@ def _request_parts(entry):
                 decision_line.append(plain_html(_time(moment)))
             header.append(f"<b>{heading}:</b> " + " · ".join(decision_line))
         if decision.get("comment"):
-            header.append(f"<b>Причина:</b>\n{quote_html(decision['comment'], expandable=True)}")
+            header.append(f"<b>Причина:</b>\n{quote_html(linkify_rule_references(decision['comment']), expandable=True)}")
     if status == "scheduled" and payload.get("scheduled_at"):
         header.append(f"<b>Выйдет:</b> {plain_html(_time(payload['scheduled_at']))}")
     if payload.get("resubmitted_after_rework"):

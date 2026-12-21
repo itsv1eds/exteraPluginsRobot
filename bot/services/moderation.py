@@ -117,7 +117,7 @@ def vote_counts(entry: dict | None, key: str = "moderation_votes") -> tuple[int,
 
 
 def rejection_reasons(entry: dict | None, lang: str = "ru") -> list[str]:
-    from bot.services.reason_templates import localize_reason
+    from bot.services.reason_templates import linkify_rule_references, localize_reason
     from bot.texts import t
 
     payload = entry.get("payload", {}) if isinstance(entry, dict) else {}
@@ -139,12 +139,12 @@ def rejection_reasons(entry: dict | None, lang: str = "ru") -> list[str]:
                     author = ""
                 if not author:
                     author = telegram_html(str(item.get("name") or t("vote_moderator_name", lang)))
-            out.append(f"{author} — {strip_blockquote_tags(telegram_html(localize_reason(reason, lang)))}")
+            out.append(f"{author} — {strip_blockquote_tags(telegram_html(linkify_rule_references(localize_reason(reason, lang))))}")
     return out
 
 
 def _format_votes_block(votes: dict, header_label: str | None = None, lang: str = "ru", *, compact: bool = False) -> str:
-    from bot.services.reason_templates import localize_reason
+    from bot.services.reason_templates import linkify_rule_references, localize_reason
     from bot.texts import t
 
     header_label = header_label or t("vote_summary_label", lang)
@@ -168,7 +168,7 @@ def _format_votes_block(votes: dict, header_label: str | None = None, lang: str 
             username = str(item.get("username") or "").strip()
             display = f"@{username}" if username else str(item.get("name") or item.get("user_id") or "?")
         reason = str(item.get("reason") or "").strip()
-        reason_text = strip_blockquote_tags(telegram_html(localize_reason(reason, lang))) if reason else t("vote_no_reason", lang)
+        reason_text = strip_blockquote_tags(telegram_html(linkify_rule_references(localize_reason(reason, lang)))) if reason else t("vote_no_reason", lang)
         details.append(f"• <b>{mark}</b> — {code_html(display)}:\n{reason_text}")
     if not details:
         return header

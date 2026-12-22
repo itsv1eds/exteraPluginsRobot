@@ -1,11 +1,12 @@
 {
   "reject": [
-    "Usefulness review - too little value compared to plugins already in the catalog",
+    "Usefulness review - no real practical value, this plugin is not needed",
     "Usefulness review - setup takes more effort than the task itself",
     "Usefulness review - no examples attached, or they don't show the claimed features",
     "Rule 2.1 - Duplicates an existing plugin with no real advantages",
     "Rule 2.1 - This feature is already built into exteraGram, AyuGram, or Telegram",
     "Rule 2.2 - Too minor for a standalone plugin (just a single small tweak)",
+    "Rule 2.2 - Userbot feature: requires constant background work (AFK, clock in name, etc.) and does not make sense as a client plugin",
     "Rule 2.3 - Crashes on startup or during use on the current client",
     "Rule 2.3 - Causes heavy load or noticeable lag in the client",
     "Rule 2.3 - Breaks the client interface",

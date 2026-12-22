@@ -14,7 +14,7 @@ from bot.formatting import plain_html, telegram_html
 from bot.languages import SUPPORTED_LANGUAGES, localized_value, normalize_language
 from core.client_features import format_feature_link, format_feature_title
 
-REASON_TEMPLATES_VERSION = 5
+REASON_TEMPLATES_VERSION = 6
 TEMPLATES_LIMIT = 30
 TEMPLATE_PAGE_SIZE = 6
 TEMPLATE_PAGE_BUDGET = 2600
@@ -106,6 +106,7 @@ _HISTORICAL_TRANSLATIONS = (
     ('Код обновления аккуратный, лишних зависимостей и скрытых действий нет', 'Clean update code, no unnecessary dependencies or hidden actions', 'Код оновлення охайний, немає зайвих залежностей і прихованих дій', '更新代码整洁，没有多余依赖或隐藏行为'),
     ('Замечаний к обновлению нет, новая версия готова к публикации', 'No issues with the update, the new version is ready for publication', 'Зауважень до оновлення немає, нова версія готова до публікації', '更新没有发现问题，新版本可以发布'),
     ('П. 2.5 — Изменения с использованием ИИ доработаны и проверены: автор понимает новый код, регрессий не найдено, интерфейс соответствует стилю клиента', 'Rule 2.5 — AI-assisted changes have been refined and tested: the author understands the new code, no regressions were found and the interface fits the client', 'П. 2.5 — Зміни з використанням ШІ доопрацьовані й перевірені: автор розуміє новий код, регресій не виявлено, інтерфейс відповідає стилю клієнта', '规则 2.5 — AI 辅助生成的改动已完善并测试：作者理解新代码，未发现回归问题，界面符合客户端风格'),
+    ('Оценка полезности - мало пользы по сравнению с тем, что уже есть в каталоге', 'Usefulness review - too little value compared to plugins already in the catalog', 'Оцінка корисності - замало користі порівняно з тим, що вже є в каталозі', '实用性评估 - 相比目录里已有的插件，实用价值不足'),
 )
 BUILTIN_TRANSLATIONS = {}
 for _bundle_tuple in _HISTORICAL_TRANSLATIONS:

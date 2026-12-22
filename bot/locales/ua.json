@@ -5,6 +5,7 @@
   "category_chats_label_btn": "Чати",
   "category_chats_label_msg": "<tg-emoji emoji-id=\"5395535163608309906\">💭</tg-emoji> Чати",
   "category_chats_tag": "#Чати",
+  "category_media_label_btn": "Медіа",
   "category_media_label_msg": "<tg-emoji emoji-id=\"5395759798987826784\">🖼</tg-emoji> Медіа",
   "category_media_tag": "#Медіа",
   "category_privacy_label_btn": "Приватність",

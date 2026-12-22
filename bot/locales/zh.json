@@ -5,6 +5,7 @@
   "category_chats_label_btn": "聊天",
   "category_chats_label_msg": "<tg-emoji emoji-id=\"5395535163608309906\">💭</tg-emoji> 聊天",
   "category_chats_tag": "#聊天",
+  "category_media_label_btn": "媒体",
   "category_media_label_msg": "<tg-emoji emoji-id=\"5395759798987826784\">🖼</tg-emoji> 媒体",
   "category_media_tag": "#媒体",
   "category_privacy_label_btn": "隐私",

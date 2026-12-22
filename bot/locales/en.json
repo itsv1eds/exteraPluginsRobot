@@ -5,6 +5,7 @@
   "category_chats_label_btn": "Chats",
   "category_chats_label_msg": "<tg-emoji emoji-id=\"5395535163608309906\">💭</tg-emoji> Chats",
   "category_chats_tag": "#Chats",
+  "category_media_label_btn": "Media",
   "category_media_label_msg": "<tg-emoji emoji-id=\"5395759798987826784\">🖼</tg-emoji> Media",
   "category_media_tag": "#Media",
   "category_privacy_label_btn": "Privacy",

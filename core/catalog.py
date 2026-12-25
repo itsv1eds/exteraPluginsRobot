@@ -1,11 +1,11 @@
-import difflib
 import hashlib
+import json
 import random
 import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
-from core.storage import load_icons, load_plugins
+from core.storage import DATA_DIR, load_icons, load_plugins
 from core.categories import categories_for, normalize_categories
 
 CatalogEntry = Dict[str, Any]
@@ -34,6 +34,7 @@ def find_plugin_by_deeplink_token(token: Optional[str]) -> Optional[CatalogEntry
 
 _plugins_cache: Optional[List[CatalogEntry]] = None
 _icons_cache: Optional[List[CatalogEntry]] = None
+_icons_manifest_mtime: Optional[int] = None
 _published_plugins_cache: Optional[List[CatalogEntry]] = None
 _published_icons_cache: Optional[List[CatalogEntry]] = None
 _slug_index: Dict[str, CatalogEntry] = {}
@@ -48,9 +49,10 @@ def _is_legacy_external(plugin: CatalogEntry) -> bool:
 
 
 def invalidate_catalog_cache() -> None:
-    global _plugins_cache, _icons_cache, _published_plugins_cache, _published_icons_cache
+    global _plugins_cache, _icons_cache, _icons_manifest_mtime, _published_plugins_cache, _published_icons_cache
     _plugins_cache = None
     _icons_cache = None
+    _icons_manifest_mtime = None
     _published_plugins_cache = None
     _published_icons_cache = None
     _slug_index.clear()
@@ -84,20 +86,55 @@ def _load_plugins() -> List[CatalogEntry]:
     return _plugins_cache
 
 
+def _synced_iconpacks_manifest() -> tuple[Optional[int], List[CatalogEntry]]:
+    path = DATA_DIR / "packs" / "manifest.json"
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return None, []
+    try:
+        rows = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return mtime, []
+    if not isinstance(rows, list):
+        return mtime, []
+    return mtime, [row for row in rows if isinstance(row, dict) and row.get("slug")]
+
+
+def _icon_link(icon: CatalogEntry) -> str:
+    msg = icon.get("channel_message")
+    if isinstance(msg, dict):
+        return str(msg.get("link") or "").strip().lower()
+    return ""
+
+
 def _load_icons() -> List[CatalogEntry]:
-    global _icons_cache
-    if _icons_cache is not None:
+    global _icons_cache, _icons_manifest_mtime, _published_icons_cache
+    manifest_path = DATA_DIR / "packs" / "manifest.json"
+    try:
+        current_mtime: Optional[int] = manifest_path.stat().st_mtime_ns
+    except OSError:
+        current_mtime = None
+    if _icons_cache is not None and _icons_manifest_mtime == current_mtime:
         return _icons_cache
-    
+
+    _published_icons_cache = None
     database = load_icons()
-    _icons_cache = database.get("iconpacks", [])
-    
+    db_icons = [i for i in database.get("iconpacks", []) if isinstance(i, dict)]
+    mtime, synced = _synced_iconpacks_manifest()
+    _icons_manifest_mtime = mtime
+
+    synced_links = {_icon_link(row) for row in synced if _icon_link(row)}
+    merged = [icon for icon in db_icons if not _icon_link(icon) or _icon_link(icon) not in synced_links]
+    merged.extend(synced)
+    _icons_cache = merged
+
     _icon_slug_index.clear()
     for icon in _icons_cache:
         slug = _normalize_slug(icon.get("slug"))
         if slug:
             _icon_slug_index[slug] = icon
-    
+
     return _icons_cache
 
 
@@ -148,12 +185,36 @@ def list_published_icons(limit: Optional[int] = None) -> List[CatalogEntry]:
     return entries
 
 
-def list_plugins_by_category(category_key: str) -> List[CatalogEntry]:
+def _plugin_updated_key(plugin: CatalogEntry) -> tuple[str, str]:
+    updates = plugin.get("updates")
+    latest = ""
+    if isinstance(updates, list):
+        dates = [str(u.get("date") or "") for u in updates if isinstance(u, dict) and u.get("date")]
+        if dates:
+            latest = max(dates)
+    if not latest:
+        latest = str(plugin.get("updated_at") or plugin.get("published_at") or "")
+    return (latest.lower(), str(plugin.get("slug") or "").lower())
+
+
+def _plugin_popular_key(plugin: CatalogEntry) -> tuple[int, str, str]:
+    msg = plugin.get("channel_message") if isinstance(plugin.get("channel_message"), dict) else {}
+    views = msg.get("views")
+    view_count = views if type(views) is int and views >= 0 else -1
+    updated, slug = _plugin_updated_key(plugin)
+    return (view_count, updated, slug)
+
+
+def list_plugins_by_category(category_key: str, sort: str = "new") -> List[CatalogEntry]:
     entries = _get_published_plugins()
-    if category_key in (None, "", "_all"):
-        return entries
-    selected = normalize_categories(category_key)
-    return [p for p in entries if any(key in categories_for(p) for key in selected)]
+    if category_key not in (None, "", "_all"):
+        selected = normalize_categories(category_key)
+        entries = [p for p in entries if any(key in categories_for(p) for key in selected)]
+    if sort == "updated":
+        return sorted(entries, key=_plugin_updated_key, reverse=True)
+    if sort == "popular":
+        return sorted(entries, key=_plugin_popular_key, reverse=True)
+    return entries
 
 
 _RU_LAYOUT = "йцукенгшщзхъфывапролджэячсмитьбю"
@@ -186,6 +247,46 @@ def _search_fields(entry: CatalogEntry, extra) -> tuple[List[str], str]:
     return [_fold(name) for name in names if name], _fold(" ".join(str(item) for item in details if item))
 
 
+def _dl_dist(a: str, b: str, limit: int) -> int:
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        row_min = limit + 1
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, d[i - 2][j - 2] + 1)
+            d[i][j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > limit:
+            return limit + 1
+    return d[la][lb]
+
+
+def _fuzzy_word_matches(word: str, tokens: List[str]) -> bool:
+    if len(word) < 3:
+        return False
+    lim = 1 if len(word) <= 5 else 2
+    for tok in tokens:
+        if len(tok) < 2:
+            continue
+        if _dl_dist(word, tok, lim) <= lim:
+            return True
+        if len(tok) > len(word) and _dl_dist(word, tok[:len(word)], 1) <= 1:
+            return True
+    return False
+
+
 def _search(entries: List[CatalogEntry], query: str, limit: int, extra=None) -> List[CatalogEntry]:
     variants = _query_variants(query)
     if not variants:
@@ -197,30 +298,29 @@ def _search(entries: List[CatalogEntry], query: str, limit: int, extra=None) -> 
     fields = []
     for position, entry in enumerate(entries):
         names, details = _search_fields(entry, extra)
-        fields.append((names, entry))
+        full_hay = " ".join(names) + " " + details
+        fields.append((full_hay, position, entry))
         rank = None
         for variant in variants:
             if any(name.startswith(variant) for name in names):
                 rank = 0
             elif any(variant in name for name in names):
                 rank = 1 if rank is None else min(rank, 1)
-            elif all(word in " ".join(names) + " " + details for word in variant.split()):
+            elif all(word in full_hay for word in variant.split()):
                 rank = 2 if rank is None else min(rank, 2)
             if rank == 0:
                 break
         if rank is not None:
             ranked.append((rank, position, entry))
     if not ranked:
-        lookup = {}
-        for names, entry in fields:
-            for name in names:
-                lookup.setdefault(name, entry)
-        close = difflib.get_close_matches(variants[0], list(lookup), n=limit, cutoff=0.6)
-        seen = set()
-        for position, name in enumerate(close):
-            entry = lookup[name]
-            if id(entry) not in seen:
-                seen.add(id(entry))
+        words = variants[0].split()
+        word_variants = [[w, *[v for v in (w.translate(_TO_EN), w.translate(_TO_RU)) if v != w]] for w in words]
+        for full_hay, position, entry in fields:
+            tokens = re.findall(r"[a-zа-я0-9]+", full_hay)
+            if all(
+                any(v in full_hay or _fuzzy_word_matches(v, tokens) for v in wv)
+                for wv in word_variants
+            ):
                 ranked.append((3, position, entry))
     ranked.sort(key=lambda item: item[:2])
     return [(entry, rank) for rank, _, entry in ranked[:limit]]

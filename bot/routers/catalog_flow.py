@@ -31,7 +31,7 @@ from bot.languages import category_labels, localized_value
 from core.categories import categories_for
 from bot.callback_tokens import decode_slug, encode_slug
 from bot.formatting import plain_html, quote_html
-from bot.helpers import _link_preview_url, ack, answer, image_path, link_preview_options, localized_image_key, strip_html
+from bot.helpers import _link_preview_url, ack, answer, exitfy_card_url, exitfy_thumb_url, image_path, link_preview_options, localized_image_key, strip_html
 from bot.helpers import with_hidden_preview_link as _with_hidden_preview_link
 from bot.icons import CATEGORY_FALLBACKS, CATEGORY_ICONS, ICONS
 from bot.menu_owner import MenuOwnerMiddleware
@@ -75,7 +75,9 @@ from core.storage import load_joinly
 from core.storage import save_joinly
 from core.request_store import get_request_by_id, get_request_by_plugin_id, get_user_requests, request_callback_token, update_request_payload
 from bot.services.moderation import VOTABLE_REQUEST_STATUSES, forum_text_with_votes, public_vote_counts, vote_card_caption
+from bot.services.analytics import record_plugin_open
 from bot.services.inline import answer_inline, parse_inline_language
+from bot.routers.inline_flow import remember_inline_plugin
 from bot.services.publish import plugin_deeplink_token
 from bot.services.rules_store import load_rules, rule_text
 
@@ -420,11 +422,21 @@ async def on_page_picker(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
+_CATALOG_SORTS = ("new", "updated", "popular")
+
+
+def _next_catalog_sort(current: str) -> str:
+    if current not in _CATALOG_SORTS:
+        return "updated"
+    return _CATALOG_SORTS[(_CATALOG_SORTS.index(current) + 1) % len(_CATALOG_SORTS)]
+
+
 @router.callback_query(F.data.startswith("cat:"))
 async def on_catalog_category(cb: CallbackQuery, state: FSMContext) -> None:
     parts = cb.data.split(":")
     cat_key = parts[1]
-    page = int(parts[2]) if len(parts) > 2 else 0
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    sort = parts[3] if len(parts) > 3 and parts[3] in _CATALOG_SORTS else "new"
     lang = await get_language(cb, state)
     if cat_key != "_all":
         keys = categories_for(cat_key)
@@ -432,7 +444,7 @@ async def on_catalog_category(cb: CallbackQuery, state: FSMContext) -> None:
             await cb.answer(t("not_found", lang), show_alert=True)
             return
         cat_key = keys[0]
-    plugins = list_plugins_by_category(cat_key)
+    plugins = list_plugins_by_category(cat_key, sort=sort)
     total = len(plugins)
 
     if total == 0:
@@ -459,11 +471,30 @@ async def on_catalog_category(cb: CallbackQuery, state: FSMContext) -> None:
         title_html = t(f"category_{cat_key}_label_msg", lang)
 
     caption = title_html
-    await state.update_data(catalog_back=f"cat:{cat_key}:{page}")
+    nav_prefix = f"cat:{cat_key}" if sort == "new" else f"cat_s:{cat_key}:{sort}"
+    back_token = f"cat:{cat_key}:{page}" if sort == "new" else f"cat:{cat_key}:{page}:{sort}"
+    await state.update_data(catalog_back=back_token)
 
+    kb = paginated_list_kb(items, page, total_pages, nav_prefix, "catalog", lang=lang)
+    next_sort = _next_catalog_sort(sort)
+    kb.inline_keyboard.insert(
+        -1,
+        [_btn(t(f"catalog_sort_{sort}", lang), callback_data=f"cat:{cat_key}:0:{next_sort}", icon="updates")],
+    )
     image_key = "cat_all" if cat_key == "_all" else f"cat_{cat_key}"
-    await answer(cb, caption, paginated_list_kb(items, page, total_pages, f"cat:{cat_key}", "catalog", lang=lang), image_key)
+    await answer(cb, caption, kb, image_key)
     await ack(cb)
+
+
+@router.callback_query(F.data.startswith("cat_s:"))
+async def on_catalog_category_sorted_page(cb: CallbackQuery, state: FSMContext) -> None:
+    parts = cb.data.split(":")
+    if len(parts) < 4:
+        await ack(cb)
+        return
+    cat_key, sort, page = parts[1], parts[2], parts[3]
+    cb_clone = cb.model_copy(update={"data": f"cat:{cat_key}:{page}:{sort}"})
+    await on_catalog_category(cb_clone, state)
 
 
 def _plugin_detail_view(user, plugin: Dict[str, Any], lang: str, back: str, source: str):
@@ -489,7 +520,8 @@ def _plugin_detail_view(user, plugin: Dict[str, Any], lang: str, back: str, sour
     text = build_plugin_preview(plugin, lang)
     if request:
         text += "\n\n" + t("plugin_has_request", lang, status=_pending_label(request, lang))
-    return text, keyboard, "profile" if own else (f"cat_{category}" if category else "cat_all")
+    fallback_image = "profile" if own else (f"cat_{category}" if category else "cat_all")
+    return text, keyboard, exitfy_card_url("plugin", slug, lang) or fallback_image
 
 
 async def _show_plugin_detail(cb: CallbackQuery, state: FSMContext, slug: str, source: str) -> bool:
@@ -498,6 +530,11 @@ async def _show_plugin_detail(cb: CallbackQuery, state: FSMContext, slug: str, s
     if not plugin:
         await ack(cb, t("not_found", lang), show_alert=True)
         return False
+    if source != "my":
+        try:
+            record_plugin_open(str(plugin.get("slug") or slug), source="bot_catalog")
+        except Exception:
+            logger.exception("event=catalog.record_open_failed slug=%s", slug)
     default_back = "my:plugins:0" if source == "my" else "catalog"
     back = (await state.get_data()).get("catalog_back") or default_back
     text, keyboard, image = _plugin_detail_view(cb.from_user, plugin, lang, back, source)
@@ -651,7 +688,8 @@ async def on_icon_detail(cb: CallbackQuery, state: FSMContext) -> None:
     link = icon.get("channel_message", {}).get("link")
     data = await state.get_data()
     back = data.get("catalog_back") or "icons:0"
-    await answer(cb, text, plugin_detail_kb(link, back, lang), "iconpacks")
+    card_url = exitfy_card_url("icon", icon.get("slug") or slug, lang)
+    await answer(cb, text, plugin_detail_kb(link, back, lang), card_url or "iconpacks")
     await ack(cb)
 
 
@@ -1437,7 +1475,8 @@ async def on_inline(query: InlineQuery) -> None:
         category_key = (categories_for(plugin) or [""])[0]
         category_fallback = CATEGORY_FALLBACKS.get(category_key, "")
         title = f"{category_fallback} {name}"
-        preview_url = _plugin_category_preview_url(category_key, lang)
+        thumb_url = exitfy_thumb_url("plugin", slug, lang) or _plugin_category_preview_url(category_key, lang)
+        preview_url = exitfy_card_url("plugin", slug, lang) or thumb_url
         preview = _with_hidden_preview_link(build_inline_preview(plugin, lang, "plugin"), preview_url)
         description = _inline_description(locale.get("description") or t("catalog_inline_no_description", lang))
         author = str((plugin.get("authors") or {}).get(lang) or (plugin.get("authors") or {}).get("ru") or "").strip()
@@ -1457,11 +1496,16 @@ async def on_inline(query: InlineQuery) -> None:
                 inline_keyboard=[[InlineKeyboardButton(text=t("catalog_inline_open_in_bot", lang), url=deeplink)]]
             )
 
+        result_id = f"plugin:{hashlib.sha256(str(slug).encode()).hexdigest()[:20]}:{lang}:{idx}"
+        remember_inline_plugin(result_id, str(slug))
         results.append(
             InlineQueryResultArticle(
-                id=f"plugin:{hashlib.sha256(str(slug).encode()).hexdigest()[:20]}:{lang}:{idx}",
+                id=result_id,
                 title=title,
                 description=description[:100],
+                thumbnail_url=thumb_url,
+                thumbnail_width=512,
+                thumbnail_height=512,
                 input_message_content=InputTextMessageContent(
                     message_text=preview,
                     parse_mode=ParseMode.HTML,
@@ -1479,7 +1523,11 @@ async def on_inline(query: InlineQuery) -> None:
 
         locale = localized_value(icon, lang, {})
         name = locale.get("name") or slug
+        thumb_url = exitfy_thumb_url("icon", slug, lang)
+        card_url = exitfy_card_url("icon", slug, lang)
         preview = build_inline_preview(icon, lang, "icon")
+        if card_url:
+            preview = _with_hidden_preview_link(preview, card_url)
         description = ""
         link = icon.get("channel_message", {}).get("link")
         reply_markup = None
@@ -1493,10 +1541,14 @@ async def on_inline(query: InlineQuery) -> None:
                 id=f"icon:{hashlib.sha256(str(slug).encode()).hexdigest()[:20]}:{lang}:{idx}",
                 title=name,
                 description=description[:100],
+                thumbnail_url=thumb_url or None,
+                thumbnail_width=512 if thumb_url else None,
+                thumbnail_height=512 if thumb_url else None,
                 input_message_content=InputTextMessageContent(
                     message_text=preview,
                     parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
+                    disable_web_page_preview=not bool(card_url),
+                    link_preview_options=link_preview_options(url=card_url) if card_url else None,
                 ),
                 reply_markup=reply_markup,
             )

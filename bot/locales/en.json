@@ -903,5 +903,10 @@
   "dup_target_selected": "Duplicate target set",
   "dup_target_removed": "Removed from list",
   "dup_target_required": "For Rule 2.1, you must specify the duplicate plugin or feature.",
-  "dup_current_target": "<b>Duplicate:</b> {target}"
+  "dup_current_target": "<b>Duplicate:</b> {target}",
+  "btn_open_on_site": "Open on website",
+  "btn_open_in_web_admin": "Open in web admin",
+  "catalog_sort_new": "Sort: Newest",
+  "catalog_sort_updated": "Sort: Updated",
+  "catalog_sort_popular": "Sort: Popular"
 }

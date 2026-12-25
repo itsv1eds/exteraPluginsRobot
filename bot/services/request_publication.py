@@ -5,13 +5,15 @@ import time
 from copy import deepcopy
 from typing import Any, Dict
 
+from urllib.parse import quote
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from bot.callback_tokens import encode_slug
 from bot.context import get_lang
 from bot.formatting import plain_html, split_html, strip_blockquote_tags, telegram_html
+from bot.helpers import exitfy_url
 from bot.helpers import spawn_background
 from bot.languages import localized_value
 from bot.services.admin_notifications import finalize_admin_notify_messages, is_unreachable_chat
@@ -28,6 +30,17 @@ from core.storage import flush_documents
 from core.subscription_store import list_subscribers
 
 logger = logging.getLogger(__name__)
+_post_publish_hooks: list = []
+
+
+def register_post_publish_hook(hook) -> None:
+    if hook not in _post_publish_hooks:
+        _post_publish_hooks.append(hook)
+
+
+async def _run_post_publish_hooks(bot, entry: dict) -> None:
+    for hook in list(_post_publish_hooks):
+        await hook(bot, entry)
 
 
 def validate_publication(entry: dict | None) -> list[str]:
@@ -150,6 +163,10 @@ async def _notify_subscribers(
                      version=plain_html(plugin.get("version") or locale.get("version") or "—"), changelog=changes)
             reply_markup = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text=t("btn_open", lang), callback_data=f"plugin:{encode_slug(slug)}"),
+                InlineKeyboardButton(
+                    text=t("btn_open_on_site", lang),
+                    web_app=WebAppInfo(url=exitfy_url(f"/plugin/{quote(str(slug), safe='~')}", lang)),
+                ),
             ]])
             localized[lang] = (split_html(text, 3500), reply_markup)
         parts, reply_markup = localized[lang]
@@ -184,9 +201,23 @@ async def _finish_publish_notifications(bot, entry: dict, notify_key: str, actor
                  version=plain_html(plugin.get("version") or "—"))
         if notify_key in {"notify_published", "notify_update_published", "notify_icon_published"}:
             text = with_author_vote_summary(text, entry, lang)
-        for part in split_html(text, 3500):
+        pub_slug = str(payload.get("update_slug") or plugin.get("slug") or plugin.get("id") or "").strip()
+        author_markup = None
+        if notify_key in {"notify_published", "notify_update_published"} and pub_slug and "/" not in pub_slug:
+            author_markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text=t("btn_open_on_site", lang),
+                    web_app=WebAppInfo(url=exitfy_url(f"/plugin/{quote(pub_slug, safe='~')}", lang)),
+                ),
+            ]])
+        parts = split_html(text, 3500)
+        for idx, part in enumerate(parts):
             await bot.send_message(
-                user_id, part, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                user_id,
+                part,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=author_markup if idx + 1 == len(parts) else None,
             )
 
     calls = [
@@ -205,6 +236,8 @@ async def _finish_publish_notifications(bot, entry: dict, notify_key: str, actor
         calls.append(("removed_authors", notify_plugin_authors_removed(
             bot, removed_plugin, str(payload.get("admin_comment") or ""),
         )))
+    if _post_publish_hooks:
+        calls.append(("post_publish_hooks", _run_post_publish_hooks(bot, entry)))
     started = time.perf_counter()
     results = await asyncio.gather(*(call for _, call in calls), return_exceptions=True)
     for (name, _), result in zip(calls, results):

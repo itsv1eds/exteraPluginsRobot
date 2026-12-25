@@ -903,5 +903,10 @@
   "dup_target_selected": "已指定重复来源",
   "dup_target_removed": "已从列表中移除",
   "dup_target_required": "选择规则 2.1 时，必须指定重复的插件或功能。",
-  "dup_current_target": "<b>重复来源：</b> {target}"
+  "dup_current_target": "<b>重复来源：</b> {target}",
+  "btn_open_on_site": "在网站上打开",
+  "btn_open_in_web_admin": "在网页管理后台打开",
+  "catalog_sort_new": "排序：最新",
+  "catalog_sort_updated": "排序：最近更新",
+  "catalog_sort_popular": "排序：热门"
 }

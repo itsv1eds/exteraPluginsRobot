@@ -903,5 +903,10 @@
   "dup_target_selected": "Дубликат указан",
   "dup_target_removed": "Убрано из списка",
   "dup_target_required": "Для причины П. 2.1 нужно указать плагин или фичу-дубликат.",
-  "dup_current_target": "<b>Дубликат:</b> {target}"
+  "dup_current_target": "<b>Дубликат:</b> {target}",
+  "btn_open_on_site": "Открыть на сайте",
+  "btn_open_in_web_admin": "Открыть в веб-админке",
+  "catalog_sort_new": "Сортировка: Новые",
+  "catalog_sort_updated": "Сортировка: Обновлённые",
+  "catalog_sort_popular": "Сортировка: Популярные"
 }

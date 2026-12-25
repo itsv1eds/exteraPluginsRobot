@@ -5,6 +5,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from core.categories import categories_for
 
 from bot.callback_tokens import encode_slug
+from bot.helpers import exitfy_url
 from bot.icons import CATEGORY_ICONS, ICONS
 from bot.texts import t
 from bot.languages import LANGUAGE_FLAGS, LANGUAGE_NAMES, SUPPORTED_LANGUAGES, category_label
@@ -1127,6 +1128,7 @@ def admin_review_kb(
                           callback_data=f"adm:media:{request_callback_token(request_id)}", icon="art")])
     if user_id:
         rows.append([_btn(t("kb_admin_msg_author", lang), callback_data=f"adm:msgauthor:{request_callback_token(request_id)}", icon="edit")])
+    rows.append([_btn(t("btn_open_in_web_admin", lang), url=exitfy_url("/#admin", lang), icon="catalog")])
     rows.append([_back(lang, "adm:cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

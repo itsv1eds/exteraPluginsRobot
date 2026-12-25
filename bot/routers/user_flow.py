@@ -734,8 +734,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
                     logger.exception("event=start.record_open_failed slug=%s", plugin_slug)
                 from bot.routers.catalog_flow import _plugin_detail_view
 
-                text, keyboard, _ = _plugin_detail_view(message.from_user, plugin, lang, "catalog", "catalog")
-                sent = await answer(message, text, keyboard, "catalog")
+                text, keyboard, image = _plugin_detail_view(message.from_user, plugin, lang, "catalog", "catalog")
+                sent = await answer(message, text, keyboard, image)
                 if sent:
                     await remember_menu_owner(message, state, sent)
                 return
@@ -872,8 +872,8 @@ async def on_lang(cb: CallbackQuery, state: FSMContext) -> None:
         if plugin:
             from bot.routers.catalog_flow import _plugin_detail_view
 
-            text, keyboard, _ = _plugin_detail_view(cb.from_user, plugin, lang, "catalog", "catalog")
-            await answer(cb, text, keyboard, "catalog")
+            text, keyboard, image = _plugin_detail_view(cb.from_user, plugin, lang, "catalog", "catalog")
+            await answer(cb, text, keyboard, image)
             await cb.answer(t("language_saved", lang))
             return
 

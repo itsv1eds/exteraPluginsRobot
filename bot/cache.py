@@ -55,8 +55,9 @@ def get_config() -> Dict[str, Any]:
 
 
 def get_icons() -> List[Dict[str, Any]]:
-    data = _get_cached_sync("icons", load_icons)
-    return data.get("iconpacks", [])
+    from core.catalog import list_published_icons
+
+    return list_published_icons()
 
 
 def get_categories() -> List[Dict[str, Any]]:

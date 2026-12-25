@@ -3,9 +3,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 from bot.context import get_lang
 from bot.formatting import plain_html, split_html
+from bot.helpers import exitfy_url
 from bot.services.audit import add_audit_event
 from bot.texts import t
 from core.request_store import get_request_by_id, get_requests, update_request_payload, update_request_status
@@ -196,13 +198,26 @@ async def notify_author_approval(bot, request_id: str) -> None:
             progress = {"key": key, "parts": split_html(with_author_vote_summary(text, entry, lang), 3500), "next_part": 0}
             update_request_payload(request_id, {"approval_notification_progress": progress})
             await flush_documents("requests")
+        profile_markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text=t("btn_open_on_site", lang),
+                web_app=WebAppInfo(url=exitfy_url("/#profile", lang)),
+            ),
+        ]])
         for index in range(progress["next_part"], len(progress["parts"])):
             while True:
                 current = get_request_by_id(request_id)
                 if not current or _notification_key(current) != key:
                     return
                 try:
-                    await bot.send_message(payload["user_id"], progress["parts"][index], parse_mode="HTML", disable_web_page_preview=True)
+                    is_last = index + 1 == len(progress["parts"])
+                    await bot.send_message(
+                        payload["user_id"],
+                        progress["parts"][index],
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                        reply_markup=profile_markup if is_last else None,
+                    )
                     break
                 except TelegramRetryAfter as exc:
                     await asyncio.sleep(max(1, exc.retry_after))

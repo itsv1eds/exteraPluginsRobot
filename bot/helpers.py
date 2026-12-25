@@ -2,11 +2,13 @@ import asyncio
 import hashlib
 import html
 import logging
+import os
 import re
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Optional
+from urllib.parse import quote
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
@@ -32,6 +34,43 @@ IMAGES_DIR = BASE_DIR / "img"
 logger = logging.getLogger(__name__)
 
 _IMAGE_BASE_URL = "https://raw.githubusercontent.com/itsv1eds/exteraPluginsRobot/main/img"
+_EXITFY_DEFAULT_ORIGIN = "https://exitfy.net"
+
+
+def _exitfy_origin() -> str:
+    raw_origin = (os.getenv("EXITFY_PUBLIC_URL") or os.getenv("WEB_ORIGIN") or "").strip().rstrip("/")
+    return raw_origin if raw_origin.startswith("https://") else _EXITFY_DEFAULT_ORIGIN
+
+
+def exitfy_thumb_url(kind: str, slug: Optional[str], lang: Optional[str] = None) -> Optional[str]:
+    clean_slug = (slug or "").strip()
+    if kind not in {"plugin", "icon"} or not clean_slug or "/" in clean_slug:
+        return None
+    encoded = quote(clean_slug, safe="~")
+    lang_suffix = "?lang=en" if normalize_language(lang) == "en" else ""
+    return f"{_exitfy_origin()}/og/thumb/{kind}/{encoded}.png{lang_suffix}"
+
+
+def exitfy_card_url(kind: str, slug: Optional[str], lang: Optional[str] = None) -> Optional[str]:
+    clean_slug = (slug or "").strip()
+    if kind not in {"plugin", "icon"} or not clean_slug or "/" in clean_slug:
+        return None
+    encoded = quote(clean_slug, safe="~")
+    query = "?lang=en&v=2" if normalize_language(lang) == "en" else "?v=2"
+    return f"{_exitfy_origin()}/og/{kind}/{encoded}.png{query}"
+
+
+def exitfy_url(path: str = "", lang: Optional[str] = None) -> str:
+    clean_path = path if path.startswith(("/", "#")) else (f"/{path}" if path else "")
+    base = _exitfy_origin()
+    if normalize_language(lang) == "en":
+        if "#" in clean_path:
+            before, frag = clean_path.split("#", 1)
+            sep = "&" if "?" in before else "?"
+            return f"{base}{before}{sep}lang=en#{frag}"
+        sep = "&" if "?" in clean_path else "?"
+        return f"{base}{clean_path}{sep}lang=en"
+    return f"{base}{clean_path}"
 
 
 def image_path(image: Optional[str]) -> Optional[Path]:
@@ -158,7 +197,9 @@ def _link_preview_url(image: Optional[str]) -> Optional[str]:
 
 def link_preview_options(image: Optional[str] = None, url: Optional[str] = None,
                          *, lang: Optional[str] = None) -> Optional[LinkPreviewOptions]:
-    if lang is not None:
+    if not url and image and image.startswith(("https://", "http://")):
+        url = image
+    elif lang is not None:
         image = localized_image_key(image, lang)
     preview_url = url or _link_preview_url(image)
     if not preview_url:
@@ -440,7 +481,7 @@ async def _render_screen(
     message = callback.message if callback else target
     if not message:
         return None
-    if image:
+    if image and not image.startswith(("https://", "http://")):
         user = target.from_user or message.from_user
         image = localized_image_key(image, lang or get_lang(getattr(user, "id", None)))
     preview_options = link_preview_options(image)

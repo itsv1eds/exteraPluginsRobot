@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -543,40 +544,340 @@ async def on_compose_media(message: Message, state: FSMContext) -> None:
     await _complete_media_selection(message, state, [media])
 
 
+MAX_BUTTONS_PER_ROW = 8
+_BUTTON_STYLE_ORDER = [None, "primary", "success", "danger"]
 _BUTTON_STYLE_ALIASES = {
     "red": "danger", "danger": "danger",
     "green": "success", "success": "success",
     "blue": "primary", "primary": "primary",
 }
-_BUTTON_STYLE_RE = re.compile(r"::([a-zA-Z]+)\s*$")
+_BUTTON_MOD_RE = re.compile(r"::([a-zA-Z0-9]+)\s*$")
 
 
-def _split_button_style(url: str):
-    match = _BUTTON_STYLE_RE.search(url)
-    if not match:
-        return url, None
-    name = match.group(1).lower()
-    return url[: match.start()].strip(), _BUTTON_STYLE_ALIASES.get(name)
+def _utf16_to_py_offsets(text: str) -> list[int]:
+    offsets = [0]
+    for idx, ch in enumerate(text):
+        if ord(ch) > 0xFFFF:
+            offsets.append(idx)
+        offsets.append(idx + 1)
+    return offsets
 
 
-def _parse_buttons(text: str) -> list:
+def _extract_custom_emoji_spans(text: str, entities) -> list[tuple[int, int, str]]:
+    if not text or not entities:
+        return []
+    offsets = _utf16_to_py_offsets(text)
+    max_u16 = len(offsets) - 1
+    spans: list[tuple[int, int, str]] = []
+    for entity in entities:
+        if getattr(entity, "type", None) != "custom_emoji":
+            continue
+        emoji_id = str(getattr(entity, "custom_emoji_id", "") or "").strip()
+        if not emoji_id.isdigit():
+            continue
+        try:
+            start_u16 = int(getattr(entity, "offset", -1))
+            length_u16 = int(getattr(entity, "length", 0))
+        except (TypeError, ValueError):
+            continue
+        end_u16 = start_u16 + length_u16
+        if start_u16 < 0 or length_u16 <= 0 or end_u16 > max_u16:
+            continue
+        py_start = offsets[start_u16]
+        py_end = offsets[end_u16]
+        if py_end > py_start:
+            spans.append((py_start, py_end, emoji_id))
+    spans.sort(key=lambda item: item[0])
+    return spans
+
+
+def _strip_first_emoji(text: str, span_start: int, span_end: int, emoji_spans: list) -> tuple[str, str | None]:
+    raw = text[span_start:span_end]
+    for es, ee, eid in emoji_spans:
+        if es >= span_start and ee <= span_end:
+            cleaned = (raw[: es - span_start] + raw[ee - span_start :]).strip()
+            if not cleaned:
+                cleaned = raw.strip()
+            return cleaned, eid
+    return raw.strip(), None
+
+
+def _split_button_modifiers(url: str) -> tuple[str, str | None, str | None]:
+    clean_url = url.strip()
+    style: str | None = None
+    icon_id: str | None = None
+    while True:
+        match = _BUTTON_MOD_RE.search(clean_url)
+        if not match:
+            break
+        token = match.group(1)
+        lower = token.lower()
+        if lower in _BUTTON_STYLE_ALIASES:
+            if style is None:
+                style = _BUTTON_STYLE_ALIASES[lower]
+            clean_url = clean_url[: match.start()].strip()
+        elif token.isdigit():
+            if icon_id is None:
+                icon_id = token
+            clean_url = clean_url[: match.start()].strip()
+        else:
+            break
+    return clean_url, style, icon_id
+
+
+def _parse_buttons(text: str, entities=None) -> list:
+    source = text or ""
+    emoji_spans = _extract_custom_emoji_spans(source, entities)
     rows = []
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        sep = "|" if "|" in line else (" - " if " - " in line else None)
-        if not sep:
-            continue
-        label, _, url = line.partition(sep)
-        label, url = label.strip(), url.strip()
-        url, style = _split_button_style(url)
-        if label and (url.startswith("http://") or url.startswith("https://") or url.startswith("tg://")):
-            btn = {"text": label, "url": url}
-            if style:
-                btn["style"] = style
-            rows.append([btn])
-    return rows[: limits.INLINE_BUTTONS]
+    total = 0
+    for line_match in re.finditer(r"[^\r\n]+", source):
+        if total >= limits.INLINE_BUTTONS:
+            break
+        line_start = line_match.start()
+        line_text = line_match.group(0)
+        row = []
+        pos = 0
+        while pos <= len(line_text) and total < limits.INLINE_BUTTONS:
+            next_sep = line_text.find("&&", pos)
+            if next_sep == -1:
+                seg_text = line_text[pos:]
+                seg_start = line_start + pos
+                pos = len(line_text) + 1
+            else:
+                seg_text = line_text[pos:next_sep]
+                seg_start = line_start + pos
+                pos = next_sep + 2
+            if "|" in seg_text:
+                sep_idx = seg_text.find("|")
+                sep_len = 1
+            elif " - " in seg_text:
+                sep_idx = seg_text.find(" - ")
+                sep_len = 3
+            else:
+                continue
+            label_start = seg_start
+            label_end = seg_start + sep_idx
+            url_raw = seg_text[sep_idx + sep_len :]
+            label, entity_icon = _strip_first_emoji(source, label_start, label_end, emoji_spans)
+            url, style, suffix_icon = _split_button_modifiers(url_raw.strip())
+            icon = suffix_icon or entity_icon
+            if label and url.startswith(("http://", "https://", "tg://")):
+                btn = {"text": label, "url": url}
+                if style:
+                    btn["style"] = style
+                if icon:
+                    btn["icon_custom_emoji_id"] = icon
+                row.append(btn)
+                total += 1
+        for i in range(0, len(row), MAX_BUTTONS_PER_ROW):
+            rows.append(row[i : i + MAX_BUTTONS_PER_ROW])
+    return rows
+
+
+def _parse_buttons_from_message(message: Message) -> list:
+    return _parse_buttons(message.text or "", message.entities)
+
+
+def _move_button(rows: list[list[dict]], r: int, c: int, action: str) -> tuple[list[list[dict]], int, int]:
+    copied = [list(row) for row in rows]
+    if not (0 <= r < len(copied)) or not (0 <= c < len(copied[r])):
+        return copied, r, c
+    if action == "l":
+        if c > 0:
+            copied[r][c], copied[r][c - 1] = copied[r][c - 1], copied[r][c]
+            return copied, r, c - 1
+    elif action == "r":
+        if c < len(copied[r]) - 1:
+            copied[r][c], copied[r][c + 1] = copied[r][c + 1], copied[r][c]
+            return copied, r, c + 1
+    elif action == "ju":
+        if r > 0 and len(copied[r - 1]) < MAX_BUTTONS_PER_ROW:
+            btn = copied[r].pop(c)
+            copied[r - 1].append(btn)
+            new_c = len(copied[r - 1]) - 1
+            if not copied[r]:
+                copied.pop(r)
+            return copied, r - 1, new_c
+    elif action == "jd":
+        if r < len(copied) - 1 and len(copied[r + 1]) < MAX_BUTTONS_PER_ROW:
+            btn = copied[r].pop(c)
+            copied[r + 1].append(btn)
+            new_c = len(copied[r + 1]) - 1
+            if not copied[r]:
+                copied.pop(r)
+                new_r = r
+            else:
+                new_r = r + 1
+            return copied, new_r, new_c
+    elif action == "nu":
+        if len(copied[r]) > 1:
+            btn = copied[r].pop(c)
+            copied.insert(r, [btn])
+            return copied, r, 0
+        if r > 0:
+            copied[r], copied[r - 1] = copied[r - 1], copied[r]
+            return copied, r - 1, 0
+    elif action == "nd":
+        if len(copied[r]) > 1:
+            btn = copied[r].pop(c)
+            copied.insert(r + 1, [btn])
+            return copied, r + 1, 0
+        if r < len(copied) - 1:
+            copied[r], copied[r + 1] = copied[r + 1], copied[r]
+            return copied, r + 1, 0
+    return copied, r, c
+
+
+def _button_style_label(style: str | None, lang: str) -> str:
+    keys = {
+        "primary": "poster_btn_style_blue",
+        "success": "poster_btn_style_green",
+        "danger": "poster_btn_style_red",
+    }
+    return t(keys.get(style, "poster_btn_style_default"), lang)
+
+
+def _format_buttons_layout(rows: list, selected: tuple[int, int] | None = None) -> str:
+    lines = []
+    for r, row in enumerate(rows):
+        parts = []
+        for c, btn in enumerate(row):
+            label = html.escape(str(btn.get("text") or ""))
+            icon = str(btn.get("icon_custom_emoji_id") or "").strip()
+            prefix = f'<tg-emoji emoji-id="{icon}">⭐</tg-emoji> ' if icon.isdigit() else ""
+            chip = f"[{prefix}{label}]"
+            if selected == (r, c):
+                chip = f"<b>▸ {chip}</b>"
+            parts.append(chip)
+        lines.append(f"{r + 1}. " + "  ".join(parts))
+    return "\n".join(lines)
+
+
+def _buttons_manager_kb(rows: list, lang: str) -> InlineKeyboardMarkup:
+    kb_rows = []
+    shown = 0
+    for r, row in enumerate(rows):
+        if shown >= 80:
+            break
+        kb_row = []
+        for c, btn in enumerate(row):
+            if shown >= 80:
+                break
+            style = btn.get("style") if btn.get("style") in poster.VALID_BUTTON_STYLES else None
+            raw_icon = str(btn.get("icon_custom_emoji_id") or "").strip()
+            icon = raw_icon if raw_icon.isdigit() else None
+            kb_row.append(_btn(
+                str(btn.get("text") or ""),
+                callback_data=f"pstr:btn:sel:{r}:{c}",
+                style=style,
+                icon=icon,
+            ))
+            shown += 1
+        if kb_row:
+            kb_rows.append(kb_row)
+    kb_rows.append([
+        _btn(t("poster_btn_add_button", lang), callback_data="pstr:btn:add", icon="add", style="success"),
+        _btn(t("poster_btn_bulk_buttons", lang), callback_data="pstr:btn:bulk", icon="edit"),
+    ])
+    if rows:
+        kb_rows.append([_btn(t("poster_btn_clear_buttons", lang), callback_data="pstr:btn:clear", icon="delete", style="danger")])
+    kb_rows.append([_back(lang, "pstr:preview:back")])
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+def _button_editor_kb(rows: list, r: int, c: int, lang: str) -> InlineKeyboardMarkup:
+    btn = rows[r][c]
+    row = rows[r]
+    kb_rows = []
+
+    row_a = []
+    if c > 0:
+        row_a.append(_btn("⬅️", callback_data=f"pstr:btn:mv:l:{r}:{c}"))
+    if c < len(row) - 1:
+        row_a.append(_btn("➡️", callback_data=f"pstr:btn:mv:r:{r}:{c}"))
+    if row_a:
+        kb_rows.append(row_a)
+
+    row_b = []
+    if r > 0 and len(rows[r - 1]) < MAX_BUTTONS_PER_ROW:
+        row_b.append(_btn(f'⬆️ {t("poster_btn_mv_join_up", lang)}', callback_data=f"pstr:btn:mv:ju:{r}:{c}"))
+    if r < len(rows) - 1 and len(rows[r + 1]) < MAX_BUTTONS_PER_ROW:
+        row_b.append(_btn(f'⬇️ {t("poster_btn_mv_join_down", lang)}', callback_data=f"pstr:btn:mv:jd:{r}:{c}"))
+    if row_b:
+        kb_rows.append(row_b)
+
+    row_c = []
+    if r > 0 or len(row) > 1:
+        row_c.append(_btn(f'⤴️ {t("poster_btn_mv_row_up", lang)}', callback_data=f"pstr:btn:mv:nu:{r}:{c}"))
+    if r < len(rows) - 1 or len(row) > 1:
+        row_c.append(_btn(f'⤵️ {t("poster_btn_mv_row_down", lang)}', callback_data=f"pstr:btn:mv:nd:{r}:{c}"))
+    if row_c:
+        kb_rows.append(row_c)
+
+    style = btn.get("style") if btn.get("style") in poster.VALID_BUTTON_STYLES else None
+    kb_rows.append([
+        _btn(t("poster_btn_edit_btn_text", lang), callback_data=f"pstr:btn:etext:{r}:{c}", icon="edit"),
+        _btn(t("poster_btn_edit_btn_url", lang), callback_data=f"pstr:btn:eurl:{r}:{c}", icon="link"),
+    ])
+    kb_rows.append([
+        _btn(t("poster_btn_edit_btn_emoji", lang), callback_data=f"pstr:btn:eemoji:{r}:{c}", icon="star"),
+        _btn(
+            t("poster_btn_edit_btn_style", lang, value=_button_style_label(style, lang)),
+            callback_data=f"pstr:btn:estyle:{r}:{c}",
+            icon="art",
+            style=style,
+        ),
+    ])
+    kb_rows.append([_btn(t("poster_btn_delete_button", lang), callback_data=f"pstr:btn:del:{r}:{c}", icon="delete", style="danger")])
+    kb_rows.append([_back(lang, "pstr:btn:list")])
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+async def _get_button_rows(state: FSMContext) -> list[list[dict]]:
+    data = await state.get_data()
+    return [list(row) for row in (data.get("poster_buttons") or []) if row]
+
+
+async def _render_buttons_manager(target, state: FSMContext) -> None:
+    lang = _lang(target)
+    rows = await _get_button_rows(state)
+    await state.set_state(PosterFlow.editing_buttons)
+    total = sum(len(row) for row in rows)
+    if rows:
+        text = t("poster_buttons_manager", lang, count=total, layout=_format_buttons_layout(rows))
+    else:
+        text = t("poster_buttons_manager_empty", lang)
+    sent = await answer(target, text, _buttons_manager_kb(rows, lang), lang=lang)
+    if sent and getattr(sent, "message_id", None):
+        await state.update_data(preview_ctrl_msg_id=sent.message_id)
+
+
+async def _render_button_editor(target, state: FSMContext, r: int, c: int) -> None:
+    rows = await _get_button_rows(state)
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(target, state)
+        return
+    lang = _lang(target)
+    btn = rows[r][c]
+    await state.set_state(PosterFlow.editing_buttons)
+    raw_icon = str(btn.get("icon_custom_emoji_id") or "").strip()
+    icon = raw_icon if raw_icon.isdigit() else None
+    emoji_value = f'<tg-emoji emoji-id="{icon}">⭐</tg-emoji> <code>{icon}</code>' if icon else "—"
+    style = btn.get("style") if btn.get("style") in poster.VALID_BUTTON_STYLES else None
+    text = t(
+        "poster_button_editor",
+        lang,
+        text=html.escape(str(btn.get("text") or "")),
+        url=html.escape(str(btn.get("url") or "")),
+        style=_button_style_label(style, lang),
+        emoji=emoji_value,
+        row=r + 1,
+        col=c + 1,
+        layout=_format_buttons_layout(rows, selected=(r, c)),
+    )
+    sent = await answer(target, text, _button_editor_kb(rows, r, c, lang), lang=lang)
+    if sent and getattr(sent, "message_id", None):
+        await state.update_data(preview_ctrl_msg_id=sent.message_id)
 
 
 _AUTODEL_PRESETS = [0, 60, 360, 1440, 10080]
@@ -687,19 +988,29 @@ async def _render_preview(target, state: FSMContext) -> None:
 
 @router.callback_query(PosterFlow.composing_buttons, F.data == "pstr:skip:buttons")
 async def on_skip_buttons(cb: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(poster_buttons=[], from_preview=False)
-    await _render_preview(cb, state)
+    data = await state.get_data()
+    from_manager = bool(data.get("from_buttons_manager"))
+    await state.update_data(poster_buttons=[], from_preview=False, from_buttons_manager=False)
+    if from_manager:
+        await _render_buttons_manager(cb, state)
+    else:
+        await _render_preview(cb, state)
     await ack(cb)
 
 
 @router.message(PosterFlow.composing_buttons)
 async def on_compose_buttons(message: Message, state: FSMContext) -> None:
-    buttons = _parse_buttons(message.text or "")
+    buttons = _parse_buttons_from_message(message)
     if not buttons:
-        await message.answer(t("poster_err_bad_buttons", _lang(message)))
+        await message.answer(t("poster_err_bad_buttons", _lang(message)), parse_mode=ParseMode.HTML)
         return
-    await state.update_data(poster_buttons=buttons, from_preview=False)
-    await _render_preview(message, state)
+    data = await state.get_data()
+    from_manager = bool(data.get("from_buttons_manager"))
+    await state.update_data(poster_buttons=buttons, from_preview=False, from_buttons_manager=False)
+    if from_manager:
+        await _render_buttons_manager(message, state)
+    else:
+        await _render_preview(message, state)
 
 
 @router.callback_query(PosterFlow.previewing, F.data == "pstr:edit:text")
@@ -745,10 +1056,296 @@ async def on_edit_media(cb: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(PosterFlow.previewing, F.data == "pstr:edit:buttons")
 async def on_edit_buttons(cb: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(from_preview=True)
-    await state.set_state(PosterFlow.composing_buttons)
-    await answer(cb, t("poster_compose_buttons", _lang(cb)), _skip_kb("buttons", _lang(cb)))
+    await _render_buttons_manager(cb, state)
     await ack(cb)
+
+
+@router.callback_query(
+    StateFilter(
+        PosterFlow.editing_buttons,
+        PosterFlow.adding_button,
+        PosterFlow.composing_buttons,
+        PosterFlow.editing_button_text,
+        PosterFlow.editing_button_url,
+        PosterFlow.editing_button_emoji,
+    ),
+    F.data == "pstr:btn:list",
+)
+async def on_buttons_list(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(from_buttons_manager=False, editing_btn_pos=None)
+    await _render_buttons_manager(cb, state)
+    await ack(cb)
+
+
+@router.callback_query(
+    StateFilter(
+        PosterFlow.editing_buttons,
+        PosterFlow.editing_button_text,
+        PosterFlow.editing_button_url,
+        PosterFlow.editing_button_emoji,
+    ),
+    F.data.regexp(r"^pstr:btn:sel:\d+:\d+$"),
+)
+async def on_button_select(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    await state.update_data(editing_btn_pos=None)
+    await _render_button_editor(cb, state, int(rs), int(cs))
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:mv:(l|r|ju|jd|nu|nd):\d+:\d+$"))
+async def on_button_move(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, op, rs, cs = cb.data.split(":")
+    rows = await _get_button_rows(state)
+    new_rows, new_r, new_c = _move_button(rows, int(rs), int(cs), op)
+    await state.update_data(poster_buttons=new_rows)
+    await _render_button_editor(cb, state, new_r, new_c)
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:estyle:\d+:\d+$"))
+async def on_button_cycle_style(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(cb, state)
+        await ack(cb)
+        return
+    cur = rows[r][c].get("style")
+    if cur not in _BUTTON_STYLE_ORDER:
+        cur = None
+    next_style = _BUTTON_STYLE_ORDER[(_BUTTON_STYLE_ORDER.index(cur) + 1) % len(_BUTTON_STYLE_ORDER)]
+    btn = dict(rows[r][c])
+    if next_style:
+        btn["style"] = next_style
+    else:
+        btn.pop("style", None)
+    rows[r][c] = btn
+    await state.update_data(poster_buttons=rows)
+    await _render_button_editor(cb, state, r, c)
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:del:\d+:\d+$"))
+async def on_button_delete(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if 0 <= r < len(rows) and 0 <= c < len(rows[r]):
+        rows[r].pop(c)
+        if not rows[r]:
+            rows.pop(r)
+        await state.update_data(poster_buttons=rows)
+    await _render_buttons_manager(cb, state)
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data == "pstr:btn:clear")
+async def on_buttons_clear(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(poster_buttons=[])
+    await _render_buttons_manager(cb, state)
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data == "pstr:btn:add")
+async def on_button_add_start(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = _lang(cb)
+    await state.set_state(PosterFlow.adding_button)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[_back(lang, "pstr:btn:list")]])
+    await answer(cb, t("poster_btn_add_prompt", lang), kb, lang=lang)
+    await ack(cb)
+
+
+@router.message(PosterFlow.adding_button)
+async def on_button_add_input(message: Message, state: FSMContext) -> None:
+    lang = _lang(message)
+    parsed = _parse_buttons_from_message(message)
+    if not parsed:
+        await message.answer(t("poster_err_bad_buttons", lang), parse_mode=ParseMode.HTML)
+        return
+    rows = await _get_button_rows(state)
+    remaining = limits.INLINE_BUTTONS - sum(len(row) for row in rows)
+    if remaining <= 0:
+        await message.answer(t("poster_err_buttons_limit", lang, limit=limits.INLINE_BUTTONS), parse_mode=ParseMode.HTML)
+        await _render_buttons_manager(message, state)
+        return
+    for row in parsed:
+        if remaining <= 0:
+            break
+        chunk = row[:remaining]
+        if chunk:
+            rows.append(chunk)
+            remaining -= len(chunk)
+    await state.update_data(poster_buttons=rows)
+    await _render_buttons_manager(message, state)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data == "pstr:btn:bulk")
+async def on_buttons_bulk(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = _lang(cb)
+    await state.update_data(from_buttons_manager=True)
+    await state.set_state(PosterFlow.composing_buttons)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_btn(t("btn_skip", lang), callback_data="pstr:skip:buttons", icon="forward")],
+        [_back(lang, "pstr:btn:list")],
+    ])
+    await answer(cb, t("poster_compose_buttons", lang), kb, lang=lang)
+    await ack(cb)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:etext:\d+:\d+$"))
+async def on_button_edit_text_start(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(cb, state)
+        await ack(cb)
+        return
+    lang = _lang(cb)
+    await state.update_data(editing_btn_pos=[r, c])
+    await state.set_state(PosterFlow.editing_button_text)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[_back(lang, f"pstr:btn:sel:{r}:{c}")]])
+    await answer(cb, t("poster_btn_edit_text_prompt", lang), kb, lang=lang)
+    await ack(cb)
+
+
+@router.message(PosterFlow.editing_button_text)
+async def on_button_edit_text_input(message: Message, state: FSMContext) -> None:
+    lang = _lang(message)
+    raw = message.text or ""
+    if not raw.strip():
+        await message.answer(t("poster_err_empty_btn_text", lang), parse_mode=ParseMode.HTML)
+        return
+    data = await state.get_data()
+    pos = data.get("editing_btn_pos")
+    rows = [list(row) for row in (data.get("poster_buttons") or []) if row]
+    if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+        await _render_buttons_manager(message, state)
+        return
+    r, c = int(pos[0]), int(pos[1])
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(message, state)
+        return
+    emoji_spans = _extract_custom_emoji_spans(raw, message.entities)
+    label, emoji_id = _strip_first_emoji(raw, 0, len(raw), emoji_spans)
+    if not label:
+        await message.answer(t("poster_err_empty_btn_text", lang), parse_mode=ParseMode.HTML)
+        return
+    btn = dict(rows[r][c])
+    btn["text"] = label
+    if emoji_id:
+        btn["icon_custom_emoji_id"] = emoji_id
+    rows[r][c] = btn
+    await state.update_data(poster_buttons=rows, editing_btn_pos=None)
+    await _render_button_editor(message, state, r, c)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:eurl:\d+:\d+$"))
+async def on_button_edit_url_start(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(cb, state)
+        await ack(cb)
+        return
+    lang = _lang(cb)
+    await state.update_data(editing_btn_pos=[r, c])
+    await state.set_state(PosterFlow.editing_button_url)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[_back(lang, f"pstr:btn:sel:{r}:{c}")]])
+    await answer(cb, t("poster_btn_edit_url_prompt", lang), kb, lang=lang)
+    await ack(cb)
+
+
+@router.message(PosterFlow.editing_button_url)
+async def on_button_edit_url_input(message: Message, state: FSMContext) -> None:
+    lang = _lang(message)
+    url = (message.text or "").strip()
+    if not url.startswith(("http://", "https://", "tg://")):
+        await message.answer(t("poster_err_bad_btn_url", lang), parse_mode=ParseMode.HTML)
+        return
+    data = await state.get_data()
+    pos = data.get("editing_btn_pos")
+    rows = [list(row) for row in (data.get("poster_buttons") or []) if row]
+    if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+        await _render_buttons_manager(message, state)
+        return
+    r, c = int(pos[0]), int(pos[1])
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(message, state)
+        return
+    btn = dict(rows[r][c])
+    btn["url"] = url
+    rows[r][c] = btn
+    await state.update_data(poster_buttons=rows, editing_btn_pos=None)
+    await _render_button_editor(message, state, r, c)
+
+
+@router.callback_query(PosterFlow.editing_buttons, F.data.regexp(r"^pstr:btn:eemoji:\d+:\d+$"))
+async def on_button_edit_emoji_start(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(cb, state)
+        await ack(cb)
+        return
+    lang = _lang(cb)
+    await state.update_data(editing_btn_pos=[r, c])
+    await state.set_state(PosterFlow.editing_button_emoji)
+    kb_rows = []
+    if str(rows[r][c].get("icon_custom_emoji_id") or "").strip().isdigit():
+        kb_rows.append([_btn(t("poster_btn_remove_emoji", lang), callback_data=f"pstr:btn:emoji:clear:{r}:{c}", icon="delete", style="danger")])
+    kb_rows.append([_back(lang, f"pstr:btn:sel:{r}:{c}")])
+    await answer(cb, t("poster_btn_edit_emoji_prompt", lang), InlineKeyboardMarkup(inline_keyboard=kb_rows), lang=lang)
+    await ack(cb)
+
+
+@router.callback_query(
+    StateFilter(PosterFlow.editing_button_emoji, PosterFlow.editing_buttons),
+    F.data.regexp(r"^pstr:btn:emoji:clear:\d+:\d+$"),
+)
+async def on_button_emoji_clear(cb: CallbackQuery, state: FSMContext) -> None:
+    _, _, _, _, rs, cs = cb.data.split(":")
+    r, c = int(rs), int(cs)
+    rows = await _get_button_rows(state)
+    if 0 <= r < len(rows) and 0 <= c < len(rows[r]):
+        btn = dict(rows[r][c])
+        btn.pop("icon_custom_emoji_id", None)
+        rows[r][c] = btn
+        await state.update_data(poster_buttons=rows, editing_btn_pos=None)
+    await _render_button_editor(cb, state, r, c)
+    await ack(cb)
+
+
+@router.message(PosterFlow.editing_button_emoji)
+async def on_button_edit_emoji_input(message: Message, state: FSMContext) -> None:
+    lang = _lang(message)
+    raw = message.text or ""
+    emoji_spans = _extract_custom_emoji_spans(raw, message.entities)
+    emoji_id = emoji_spans[0][2] if emoji_spans else None
+    if not emoji_id and raw.strip().isdigit():
+        emoji_id = raw.strip()
+    if not emoji_id:
+        await message.answer(t("poster_err_bad_btn_emoji", lang), parse_mode=ParseMode.HTML)
+        return
+    data = await state.get_data()
+    pos = data.get("editing_btn_pos")
+    rows = [list(row) for row in (data.get("poster_buttons") or []) if row]
+    if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+        await _render_buttons_manager(message, state)
+        return
+    r, c = int(pos[0]), int(pos[1])
+    if not (0 <= r < len(rows) and 0 <= c < len(rows[r])):
+        await _render_buttons_manager(message, state)
+        return
+    btn = dict(rows[r][c])
+    btn["icon_custom_emoji_id"] = emoji_id
+    rows[r][c] = btn
+    await state.update_data(poster_buttons=rows, editing_btn_pos=None)
+    await _render_button_editor(message, state, r, c)
 
 
 @router.callback_query(PosterFlow.previewing, F.data == "pstr:preview:autodelmenu")
@@ -809,8 +1406,13 @@ async def on_preview_repeat_set(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
-@router.callback_query(PosterFlow.previewing, F.data == "pstr:preview:back")
+@router.callback_query(
+    StateFilter(PosterFlow.previewing, PosterFlow.editing_buttons, PosterFlow.composing_buttons),
+    F.data == "pstr:preview:back",
+)
 async def on_preview_back(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(from_preview=False, from_buttons_manager=False)
+    await state.set_state(PosterFlow.previewing)
     await _render_preview(cb, state)
     await ack(cb)
 

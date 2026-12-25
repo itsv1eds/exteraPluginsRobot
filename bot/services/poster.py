@@ -375,8 +375,17 @@ def _build_keyboard(buttons: List[List[Dict[str, Any]]]):
             style = btn.get("style")
             if style not in VALID_BUTTON_STYLES:
                 style = None
+            icon = str(btn.get("icon_custom_emoji_id") or "").strip()
+            if not icon.isdigit():
+                icon = None
             if text and url:
-                built.append(InlineKeyboardButton(text=text, url=url, style=style))
+                btn_text = f" {text}" if icon and not text.startswith((" ", "\n")) else text
+                built.append(InlineKeyboardButton(
+                    text=btn_text,
+                    url=url,
+                    style=style,
+                    icon_custom_emoji_id=icon,
+                ))
         if built:
             rows.append(built)
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None

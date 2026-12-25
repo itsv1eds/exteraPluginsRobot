@@ -32,7 +32,7 @@ from bot.context import get_lang
 from bot import limits
 from bot.formatting import plain_html, rich_html, telegram_html
 from bot.helpers import ack, answer, blank_and_delete, track_screen
-from bot.keyboards import _back, _btn, _cancel
+from bot.keyboards import _back, _btn, _cancel, pager_row
 from bot.menu_owner import MenuOwnerMiddleware
 from bot.states import PosterFlow
 from bot.texts import t
@@ -45,6 +45,7 @@ router.callback_query.middleware(MenuOwnerMiddleware())
 
 TZ_DISPLAY = timezone(timedelta(hours=5))
 _MEDIA_GROUP_SETTLE_SECONDS = 0.8
+_SENT_POSTS_PER_PAGE = 8
 _media_group_buffers: dict[tuple[int, int, str], dict] = {}
 
 
@@ -137,9 +138,10 @@ def _home_kb(channels: list, lang: str, admin_mode: bool = False, tz_label: str 
     for ch in channels:
         title = str(ch.get("title") or ch.get("chat_id"))
         rows.append([_btn(f"{title}", callback_data=f"pstr:ch:{ch.get('chat_id')}", icon="send")])
+    rows.append([_btn(t("poster_btn_add_channel", lang), callback_data="pstr:ch:add", icon="add", style="success")])
     rows.append([
-        _btn(t("poster_btn_add_channel", lang), callback_data="pstr:ch:add", icon="add", style="success"),
         _btn(t("poster_btn_my_posts", lang), callback_data="pstr:posts", icon="clock"),
+        _btn(t("poster_btn_sent_posts", lang), callback_data="pstr:sent", icon="file"),
     ])
     rows.append([_btn(t("poster_btn_tz", lang, value=tz_label or _tz_label(TZ_DISPLAY)), callback_data="pstr:tz", icon="clock")])
     back_cb = "adm:menu" if admin_mode else "profile"
@@ -188,6 +190,26 @@ def _posts_kb(posts: list, lang: str, tz: timezone | None = None) -> InlineKeybo
             f"{_fmt_local(p.get('run_at', ''), tz)} · {_channel_label(p.get('chat_id'))}",
             callback_data=f"pstr:post:{p.get('id')}", icon="clock",
         )])
+    rows.append([_back(lang, "pstr:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _sent_posts_kb(posts: list, lang: str, tz: timezone | None = None, page: int = 0) -> InlineKeyboardMarkup:
+    sent = [p for p in posts if p.get("status") == "sent" and p.get("sent_message_id")]
+    sent.sort(key=lambda p: str(p.get("run_at") or ""), reverse=True)
+    total_pages = max((len(sent) + _SENT_POSTS_PER_PAGE - 1) // _SENT_POSTS_PER_PAGE, 1)
+    page = min(max(int(page or 0), 0), total_pages - 1)
+    chunk = sent[page * _SENT_POSTS_PER_PAGE : (page + 1) * _SENT_POSTS_PER_PAGE]
+    rows = [
+        [_btn(
+            f"{_fmt_local(p.get('run_at', ''), tz)} · {_channel_label(p.get('chat_id'))}",
+            callback_data=f"pstr:post:{p.get('id')}", icon="file",
+        )]
+        for p in chunk
+    ]
+    pager = pager_row(page, total_pages, "pstr:sent:p")
+    if pager:
+        rows.append(pager)
     rows.append([_back(lang, "pstr:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -365,7 +387,8 @@ async def on_new_post(cb: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(PosterFlow.composing_text)
     await state.update_data(poster_chat_id=chat_id, poster_media=[], poster_buttons=[],
                             poster_html="", poster_delete_after=0, poster_delete_at_iso=None,
-                            poster_repeat_days=0, editing_post_id=None, poster_rich=False)
+                            poster_repeat_days=0, editing_post_id=None, editing_post_status=None,
+                            poster_rich=False)
     await answer(cb, t("poster_compose_text", _lang(cb)), _skip_kb("text", _lang(cb)))
     await ack(cb)
 
@@ -551,6 +574,7 @@ _BUTTON_STYLE_ALIASES = {
     "green": "success", "success": "success",
     "blue": "primary", "primary": "primary",
 }
+_BUTTON_ROW_SEP_RE = re.compile(r"&&|[ \t]+&[ \t]+")
 _BUTTON_MOD_RE = re.compile(r"::([a-zA-Z0-9]+)\s*$")
 
 
@@ -636,17 +660,15 @@ def _parse_buttons(text: str, entities=None) -> list:
         line_start = line_match.start()
         line_text = line_match.group(0)
         row = []
+        segments = []
         pos = 0
-        while pos <= len(line_text) and total < limits.INLINE_BUTTONS:
-            next_sep = line_text.find("&&", pos)
-            if next_sep == -1:
-                seg_text = line_text[pos:]
-                seg_start = line_start + pos
-                pos = len(line_text) + 1
-            else:
-                seg_text = line_text[pos:next_sep]
-                seg_start = line_start + pos
-                pos = next_sep + 2
+        for sep_match in _BUTTON_ROW_SEP_RE.finditer(line_text):
+            segments.append((line_start + pos, line_text[pos : sep_match.start()]))
+            pos = sep_match.end()
+        segments.append((line_start + pos, line_text[pos:]))
+        for seg_start, seg_text in segments:
+            if total >= limits.INLINE_BUTTONS:
+                break
             if "|" in seg_text:
                 sep_idx = seg_text.find("|")
                 sep_len = 1
@@ -661,7 +683,11 @@ def _parse_buttons(text: str, entities=None) -> list:
             label, entity_icon = _strip_first_emoji(source, label_start, label_end, emoji_spans)
             url, style, suffix_icon = _split_button_modifiers(url_raw.strip())
             icon = suffix_icon or entity_icon
-            if label and url.startswith(("http://", "https://", "tg://")):
+            if (
+                label
+                and url.startswith(("http://", "https://", "tg://"))
+                and not any(ch.isspace() for ch in url)
+            ):
                 btn = {"text": label, "url": url}
                 if style:
                     btn["style"] = style
@@ -896,7 +922,15 @@ _REPEAT_LABELS = {
 
 
 def _preview_kb(lang: str, admin_mode: bool = False, autodel_label: str = "нет",
-                repeat_label: str = "нет", rich: bool = False) -> InlineKeyboardMarkup:
+                repeat_label: str = "нет", rich: bool = False, editing: bool = False,
+                editing_status: str | None = None) -> InlineKeyboardMarkup:
+    if editing_status == "sent":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [_btn(t("btn_edit_text", lang), callback_data="pstr:edit:text", icon="edit")],
+            [_btn(t("poster_btn_edit_buttons", lang), callback_data="pstr:edit:buttons", icon="link")],
+            [_btn(t("poster_btn_save_live", lang), callback_data="pstr:save", icon="yes", style="success")],
+            [_cancel(lang, "pstr:sent")],
+        ])
     rows = [
         [_btn(t("btn_edit_text", lang), callback_data="pstr:edit:text", icon="edit")],
         [_btn(t("poster_btn_rich_on" if rich else "poster_btn_rich_off", lang),
@@ -915,6 +949,8 @@ def _preview_kb(lang: str, admin_mode: bool = False, autodel_label: str = "не�
     ]
     if admin_mode:
         rows.append([_btn(t("poster_btn_updated_plugins", lang), callback_data="pstr:preview:upd", icon="updates")])
+    if editing:
+        rows.append([_btn(t("poster_btn_save_changes", lang), callback_data="pstr:save", icon="yes", style="success")])
     rows.append([_btn(t("btn_publish_now", lang), callback_data="pstr:publishnow", icon="send", style="success")])
     rows.append([_btn(t("btn_schedule", lang), callback_data="pstr:schedule", icon="clock", style="success")])
     rows.append([_cancel(lang, "pstr:home")])
@@ -975,7 +1011,8 @@ async def _render_preview(target, state: FSMContext) -> None:
 
     admin_mode = bool(data.get("poster_admin_mode"))
     control_kb = _preview_kb(lang, admin_mode, _autodel_label(data, lang, _tz_of(target)), _repeat_label(data, lang),
-                             bool(data.get("poster_rich")))
+                             bool(data.get("poster_rich")), bool(data.get("editing_post_id")),
+                             editing_status=data.get("editing_post_status"))
     ctrl = await bot.send_message(chat_id, t("poster_preview_control", lang), reply_markup=control_kb,
                                   parse_mode=ParseMode.HTML)
     track_screen(target, ctrl, control_kb)
@@ -1263,7 +1300,7 @@ async def on_button_edit_url_start(cb: CallbackQuery, state: FSMContext) -> None
 async def on_button_edit_url_input(message: Message, state: FSMContext) -> None:
     lang = _lang(message)
     url = (message.text or "").strip()
-    if not url.startswith(("http://", "https://", "tg://")):
+    if not url.startswith(("http://", "https://", "tg://")) or any(ch.isspace() for ch in url):
         await message.answer(t("poster_err_bad_btn_url", lang), parse_mode=ParseMode.HTML)
         return
     data = await state.get_data()
@@ -1422,6 +1459,61 @@ async def on_preview_schedule(cb: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(PosterFlow.composing_time)
     await answer(cb, t("poster_compose_time", _lang(cb), tz=_tz_label(_tz_of(cb))), _time_kb(_lang(cb)))
     await ack(cb)
+
+
+@router.callback_query(PosterFlow.previewing, F.data == "pstr:save")
+async def on_preview_save(cb: CallbackQuery, state: FSMContext) -> None:
+    lang = _lang(cb)
+    data = await state.get_data()
+    editing_id = data.get("editing_post_id")
+    editing_status = data.get("editing_post_status")
+    chat_id = data.get("poster_chat_id")
+    post = poster.get_post(editing_id) if editing_id else None
+    if not post or post.get("owner_user_id") != cb.from_user.id:
+        await cb.answer(t("poster_err_not_found", lang), show_alert=True)
+        return
+    if not await _can_post(cb, chat_id):
+        await cb.answer(t("poster_err_user_not_admin", lang), show_alert=True)
+        return
+    if editing_status == "sent":
+        new_html = data.get("poster_html") or ""
+        new_buttons = data.get("poster_buttons") or []
+        try:
+            ok = await poster.edit_sent_post(cb.bot, post, new_html, new_buttons)
+        except Exception:
+            logger.exception("poster: live edit failed post=%s", editing_id)
+            await cb.answer(t("poster_edit_live_failed", lang), show_alert=True)
+            return
+        if not ok:
+            await cb.answer(t("poster_edit_live_failed", lang), show_alert=True)
+            return
+        updated_content = dict(post.get("content") or {})
+        updated_content["html_text"] = new_html
+        updated_content["buttons"] = new_buttons
+        if not poster.update_post(editing_id, cb.from_user.id, content=updated_content, allow_sent=True):
+            await cb.answer(t("poster_err_not_found", lang), show_alert=True)
+            return
+        await state.update_data(editing_post_id=None, editing_post_status=None)
+        await state.set_state(None)
+        await cb.answer(t("poster_saved_live", lang))
+        await _render_post_detail(cb, state, editing_id)
+        return
+    content = {
+        "html_text": data.get("poster_html") or "",
+        "media": data.get("poster_media") or [],
+        "buttons": data.get("poster_buttons") or [],
+        "rich": bool(data.get("poster_rich")),
+        "delete_after_minutes": int(data.get("poster_delete_after") or 0),
+        "delete_at_iso": data.get("poster_delete_at_iso") or None,
+        "repeat_days": int(data.get("poster_repeat_days") or 0),
+    }
+    if not poster.update_post(editing_id, cb.from_user.id, content=content):
+        await cb.answer(t("poster_err_not_found", lang), show_alert=True)
+        return
+    await state.update_data(editing_post_id=None, editing_post_status=None)
+    await state.set_state(None)
+    await cb.answer(t("poster_saved", lang))
+    await _render_post_detail(cb, state, editing_id)
 
 
 @router.callback_query(PosterFlow.previewing, F.data == "pstr:publishnow")
@@ -1583,29 +1675,66 @@ async def on_my_posts(cb: CallbackQuery, state: FSMContext) -> None:
     await ack(cb)
 
 
-def _post_detail_kb(post_id: str, lang: str) -> InlineKeyboardMarkup:
+async def _render_sent_posts_list(target, state: FSMContext, page: int = 0) -> None:
+    await state.set_state(None)
+    posts = [
+        p for p in poster.list_user_posts(target.from_user.id, statuses=("sent",))
+        if p.get("sent_message_id")
+    ]
+    text = t("poster_sent_posts" if posts else "poster_sent_posts_empty", _lang(target))
+    await _exit_screen(target, state, text, _sent_posts_kb(posts, _lang(target), _tz_of(target), page))
+
+
+@router.callback_query(F.data == "pstr:sent")
+async def on_sent_posts(cb: CallbackQuery, state: FSMContext) -> None:
+    await _render_sent_posts_list(cb, state, 0)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^pstr:sent:p:\d+$"))
+async def on_sent_posts_page(cb: CallbackQuery, state: FSMContext) -> None:
+    await _render_sent_posts_list(cb, state, int(cb.data.split(":")[3]))
+    await ack(cb)
+
+
+def _post_detail_kb(post_id: str, lang: str, status: str = "scheduled") -> InlineKeyboardMarkup:
+    if status == "sent":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [_btn(t("poster_btn_post_inline", lang), switch_inline_query_current_chat=post_id, icon="send")],
+            [
+                _btn(t("btn_edit", lang), callback_data=f"pstr:postedit:{post_id}", icon="edit", style="success"),
+                _btn(t("poster_btn_edit_buttons", lang), callback_data=f"pstr:postbtns:{post_id}", icon="link"),
+            ],
+            [_back(lang, "pstr:sent")],
+        ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [_btn(t("poster_btn_post_inline", lang), switch_inline_query_current_chat=post_id, icon="send")],
-        [_btn(t("btn_edit", lang), callback_data=f"pstr:postedit:{post_id}", icon="edit", style="success")],
+        [
+            _btn(t("btn_edit", lang), callback_data=f"pstr:postedit:{post_id}", icon="edit", style="success"),
+            _btn(t("poster_btn_edit_buttons", lang), callback_data=f"pstr:postbtns:{post_id}", icon="link"),
+        ],
         [_btn(t("btn_delete_post", lang), callback_data=f"pstr:postdel:{post_id}", icon="delete", style="danger")],
         [_back(lang, "pstr:posts")],
     ])
 
 
-@router.callback_query(F.data.regexp(r"^pstr:post:\w+$"))
-async def on_post_detail(cb: CallbackQuery, state: FSMContext) -> None:
-    post_id = cb.data.split(":")[2]
+async def _render_post_detail(target, state: FSMContext, post_id: str) -> bool:
     post = poster.get_post(post_id)
-    if not post or post.get("owner_user_id") != cb.from_user.id:
-        await cb.answer(t("poster_err_not_found", _lang(cb)), show_alert=True)
-        return
-    bot = cb.bot
-    chat_id = _chat_id(cb)
-    lang = _lang(cb)
+    msg = getattr(target, "message", None)
+    if not post or post.get("owner_user_id") != target.from_user.id:
+        if msg is not None:
+            await target.answer(t("poster_err_not_found", _lang(target)), show_alert=True)
+        return False
+    bot = target.bot
+    chat_id = _chat_id(target)
+    lang = _lang(target)
     data = await state.get_data()
+    prev_ctrl_id = data.get("preview_ctrl_msg_id")
     await _delete_msgs(bot, chat_id, _preview_message_ids(data))
-    await _delete_msg(bot, chat_id, data.get("preview_ctrl_msg_id"))
-    await _delete_msg(bot, chat_id, cb.message.message_id if cb.message else None)
+    await _delete_msg(bot, chat_id, prev_ctrl_id)
+    cb_msg_id = getattr(msg, "message_id", None)
+    if cb_msg_id and cb_msg_id != prev_ctrl_id:
+        await _delete_msg(bot, chat_id, cb_msg_id)
     post_msg_id = None
     try:
         post_msg = await poster.send_content(bot, chat_id, post.get("content") or {})
@@ -1614,22 +1743,52 @@ async def on_post_detail(cb: CallbackQuery, state: FSMContext) -> None:
     except Exception:
         logger.exception("poster: post detail render failed")
         post_msg_ids = []
-    when = _fmt_local(post.get("run_at", ""), _tz_of(cb))
+    when = _fmt_local(post.get("run_at", ""), _tz_of(target))
     repeat = _REPEAT_SHORT.get(int((post.get("content") or {}).get("repeat_days") or 0), "нет")
     try:
         bot_username = (await bot.me()).username or ""
     except Exception:
         bot_username = ""
+    status = str(post.get("status") or "scheduled")
+    detail_key = "poster_sent_post_detail" if status == "sent" else "poster_post_detail"
     ctrl = await bot.send_message(
-        chat_id, t("poster_post_detail", lang, datetime=when, post_id=post_id,
+        chat_id, t(detail_key, lang, datetime=when, post_id=post_id,
                    bot=bot_username, repeat=repeat,
                    channel=_channel_label(post.get("chat_id"))),
-        reply_markup=_post_detail_kb(post_id, lang), parse_mode=ParseMode.HTML)
+        reply_markup=_post_detail_kb(post_id, lang, status=status), parse_mode=ParseMode.HTML)
     await state.update_data(
         preview_post_msg_id=post_msg_id,
         preview_post_msg_ids=post_msg_ids,
         preview_ctrl_msg_id=getattr(ctrl, "message_id", None),
     )
+    return True
+
+
+async def _load_post_into_state(state: FSMContext, post_id: str, post: dict) -> None:
+    content = post.get("content") or {}
+    await state.update_data(
+        poster_chat_id=post.get("chat_id"),
+        poster_html=content.get("html_text") or "",
+        poster_media=list(content.get("media") or []),
+        poster_buttons=[list(row) for row in (content.get("buttons") or []) if row],
+        poster_delete_after=int(content.get("delete_after_minutes") or 0),
+        poster_delete_at_iso=content.get("delete_at_iso") or None,
+        poster_repeat_days=int(content.get("repeat_days") or 0),
+        poster_rich=bool(content.get("rich")),
+        poster_raw=None,
+        editing_post_id=post_id,
+        editing_post_status=str(post.get("status") or "scheduled"),
+        editing_btn_pos=None,
+        from_preview=False,
+        from_buttons_manager=False,
+    )
+
+
+@router.callback_query(F.data.regexp(r"^pstr:post:\w+$"))
+async def on_post_detail(cb: CallbackQuery, state: FSMContext) -> None:
+    post_id = cb.data.split(":")[2]
+    if not await _render_post_detail(cb, state, post_id):
+        return
     await ack(cb)
 
 
@@ -1640,20 +1799,20 @@ async def on_post_edit(cb: CallbackQuery, state: FSMContext) -> None:
     if not post or post.get("owner_user_id") != cb.from_user.id:
         await cb.answer(t("poster_err_not_found", _lang(cb)), show_alert=True)
         return
-    content = post.get("content") or {}
-    await state.update_data(
-        poster_chat_id=post.get("chat_id"),
-        poster_html=content.get("html_text") or "",
-        poster_media=content.get("media") or [],
-        poster_buttons=content.get("buttons") or [],
-        poster_delete_after=int(content.get("delete_after_minutes") or 0),
-        poster_delete_at_iso=content.get("delete_at_iso") or None,
-        poster_repeat_days=int(content.get("repeat_days") or 0),
-        poster_rich=bool(content.get("rich")),
-        editing_post_id=post_id,
-        from_preview=False,
-    )
+    await _load_post_into_state(state, post_id, post)
     await _render_preview(cb, state)
+    await ack(cb)
+
+
+@router.callback_query(F.data.regexp(r"^pstr:postbtns:\w+$"))
+async def on_post_edit_buttons(cb: CallbackQuery, state: FSMContext) -> None:
+    post_id = cb.data.split(":")[2]
+    post = poster.get_post(post_id)
+    if not post or post.get("owner_user_id") != cb.from_user.id:
+        await cb.answer(t("poster_err_not_found", _lang(cb)), show_alert=True)
+        return
+    await _load_post_into_state(state, post_id, post)
+    await _render_buttons_manager(cb, state)
     await ack(cb)
 
 

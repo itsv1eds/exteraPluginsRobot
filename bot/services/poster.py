@@ -329,16 +329,18 @@ def _update_post(post_id: str, **fields: Any) -> None:
 
 def update_post(post_id: str, owner_user_id: int,
                 content: Optional[Dict[str, Any]] = None,
-                run_at_iso: Optional[str] = None) -> bool:
+                run_at_iso: Optional[str] = None,
+                allow_sent: bool = False) -> bool:
+    allowed_statuses = ("scheduled", "sent") if allow_sent else ("scheduled",)
     doc = load_poster()
     changed = False
     for post in doc.get("posts", []):
         if (isinstance(post, dict) and post.get("id") == post_id
                 and post.get("owner_user_id") == owner_user_id
-                and post.get("status") == "scheduled"):
+                and post.get("status") in allowed_statuses):
             if content is not None:
                 post["content"] = content
-            if run_at_iso is not None:
+            if run_at_iso is not None and post.get("status") == "scheduled":
                 post["run_at"] = run_at_iso
             _audit_post(post, "edited")
             changed = True
@@ -803,6 +805,74 @@ async def delete_sent_post(bot, post: Dict[str, Any]) -> None:
         sent_message_id=None,
         sent_message_ids=[],
     )
+
+
+def _is_not_modified(exc: BaseException) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
+async def edit_sent_post(bot, post: Dict[str, Any], html_text: str, buttons: List[List[Dict[str, Any]]]) -> bool:
+    from aiogram.enums import ParseMode
+
+    chat_id = post.get("chat_id")
+    sent_message_id = post.get("sent_message_id")
+    msg_ids = [int(m) for m in (post.get("sent_message_ids") or []) if m]
+    if not chat_id or not (sent_message_id or msg_ids):
+        return False
+
+    text_msg_id = int(sent_message_id or msg_ids[0])
+    kb_msg_id = int(msg_ids[-1]) if msg_ids else text_msg_id
+    old_content = post.get("content") or {}
+    old_text = normalize_custom_emoji(str(old_content.get("html_text") or ""))
+    new_text = normalize_custom_emoji(str(html_text or ""))
+    media = [item for item in (old_content.get("media") or []) if isinstance(item, dict) and item.get("file_id")]
+    kb = _build_keyboard(buttons or [])
+    text_kb = kb if kb_msg_id == text_msg_id else None
+
+    if new_text != old_text:
+        if media:
+            if visible_length(new_text) <= CAPTION_LIMIT and "tg-emoji" not in new_text:
+                try:
+                    await _safe_send(lambda: bot.edit_message_caption(
+                        chat_id=chat_id,
+                        message_id=text_msg_id,
+                        caption=(new_text or None),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=text_kb,
+                    ))
+                except TelegramBadRequest as exc:
+                    if not _is_not_modified(exc):
+                        raise
+            else:
+                await _apply_custom_emoji(bot, chat_id, text_msg_id, new_text, text_kb)
+        else:
+            if visible_length(new_text) <= limits.MESSAGE_TEXT and "tg-emoji" not in new_text:
+                try:
+                    await _safe_send(lambda: bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=text_msg_id,
+                        text=(new_text or "—"),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=text_kb,
+                        disable_web_page_preview=True,
+                    ))
+                except TelegramBadRequest as exc:
+                    if not _is_not_modified(exc):
+                        raise
+            else:
+                await _apply_custom_emoji(bot, chat_id, text_msg_id, new_text, text_kb)
+
+    try:
+        await _safe_send(lambda: bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=kb_msg_id,
+            reply_markup=kb,
+        ))
+    except TelegramBadRequest as exc:
+        if not _is_not_modified(exc):
+            raise
+
+    return True
 
 
 _worker_task: Optional[asyncio.Task] = None

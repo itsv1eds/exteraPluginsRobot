@@ -5,14 +5,15 @@ import logging
 from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InputMediaPhoto, InputMediaVideo, Message
 
+from bot import limits
 from bot.context import get_lang
 from bot.helpers import ack
-from bot.formatting import plain_html, strip_blockquote_tags, telegram_html, user_mention
+from bot.formatting import plain_html, strip_blockquote_tags, telegram_html, user_mention, visible_html_length
 from bot.menu_owner import MenuOwnerMiddleware
 from bot.services.audit import add_audit_event
-from bot.services.dialogs import register_dialog_message, has_dialog_media, send_dialog_message
+from bot.services.dialogs import register_dialog_message, has_dialog_media
 from bot.services.file_storage import file_available
 from bot.services.moderation import moderation_config, request_title
 from bot.services.plugin_files import send_plugin_document
@@ -28,13 +29,79 @@ logger = logging.getLogger(__name__)
 _APPEAL_MIN_LEN = 40
 
 
-def _question_plugin_context(entry: dict | None) -> tuple[str, dict]:
+def _question_rejection_reason(entry: dict | None) -> str:
+    if not isinstance(entry, dict):
+        return "—"
+    from bot.services import reason_templates
+    from bot.services.moderation import rejection_reasons
+
+    for item in reversed(entry.get("history") or []):
+        if not isinstance(item, dict) or item.get("status") != "rejected":
+            continue
+        comment = str(item.get("comment") or "").strip()
+        if comment:
+            return strip_blockquote_tags(telegram_html(reason_templates.localize_reason(comment, "ru"))) or "—"
+    votes_reasons = rejection_reasons(entry, lang="ru")
+    if votes_reasons:
+        return strip_blockquote_tags("\n".join(votes_reasons)) or "—"
+    return "—"
+
+
+def _question_plugin_context(entry: dict | None) -> tuple[str, dict, list, str]:
     payload = entry.get("payload") if isinstance(entry, dict) and isinstance(entry.get("payload"), dict) else {}
     item = payload.get("plugin") or payload.get("icon")
     plugin = dict(item) if isinstance(item, dict) else {}
     description = str(payload.get("description_ru") or payload.get("description_en") or plugin.get("description") or "—")
     plugin["file_id"] = str(payload.get("moderation_file_id") or plugin.get("file_id") or "").strip()
-    return description, plugin
+    example_media = [
+        m for m in (payload.get("comment_media") or [])
+        if isinstance(m, dict) and m.get("file_id")
+    ][: limits.ALBUM_ITEMS]
+    reason = _question_rejection_reason(entry)
+    return description, plugin, example_media, reason
+
+
+async def _send_example_media_with_caption(
+    bot, chat_id: int, media: list, caption: str | None, *, topic_id: int | None = None,
+) -> list[int]:
+    if not media:
+        return []
+    kw = {"message_thread_id": topic_id} if topic_id else {}
+    if len(media) == 1:
+        item = media[0]
+        send = bot.send_video if item.get("type") == "video" else bot.send_photo
+        single_kw = dict(kw)
+        if caption is not None:
+            single_kw["caption"] = caption
+            single_kw["parse_mode"] = ParseMode.HTML
+        sent = await send(chat_id, item["file_id"], **single_kw)
+        return [int(sent.message_id)]
+    group = []
+    for idx, item in enumerate(media):
+        cls = InputMediaVideo if item.get("type") == "video" else InputMediaPhoto
+        media_kw = {"media": item["file_id"]}
+        if idx == 0 and caption is not None:
+            media_kw["caption"] = caption
+            media_kw["parse_mode"] = ParseMode.HTML
+        group.append(cls(**media_kw))
+    sent = await bot.send_media_group(chat_id, group, **kw)
+    return [int(m.message_id) for m in sent]
+
+
+async def _copy_author_media(bot, chat_id: int, source: Message, reply_to_message_id: int, message_thread_id: int | None):
+    if not has_dialog_media(source):
+        return None
+    copy_kwargs = {
+        "reply_to_message_id": reply_to_message_id,
+        "allow_sending_without_reply": True,
+    }
+    if message_thread_id:
+        copy_kwargs["message_thread_id"] = message_thread_id
+    if any(getattr(source, kind, None) for kind in (
+        "photo", "video", "animation", "document", "audio", "voice",
+    )):
+        copy_kwargs["caption"] = ""
+    return await source.copy_to(chat_id, **copy_kwargs)
 
 
 def _own_request(cb: CallbackQuery, request_id: str) -> dict | None:
@@ -103,39 +170,100 @@ async def on_moderation_contact_text(message: Message, state: FSMContext) -> Non
         return
 
     cfg = moderation_config()
-    description, plugin = _question_plugin_context(entry)
+    description, plugin, example_media, reason = _question_plugin_context(entry)
     body = t(
         "modcontact_forum", "ru",
         name=plain_html(request_title(entry) if entry else slug),
         sender=user_mention(user.id, user.username),
         description=strip_blockquote_tags(telegram_html(description)),
+        reason=reason,
         text=strip_blockquote_tags(text) or t("dialog_media_body", "ru"),
     )
+    has_plugin_file = bool(plugin.get("file_id") or file_available(plugin.get("file_path")))
+    delivered_ids: list[int] = []
+    primary_msg_id: int | None = None
     try:
-        delivered_messages = await send_dialog_message(
-            message.bot, cfg["chat_id"], body,
-            source=message, message_thread_id=cfg["topic_id"],
-        )
-        delivered = delivered_messages[0]
+        if example_media and visible_html_length(body) <= limits.CAPTION:
+            try:
+                media_ids = await _send_example_media_with_caption(
+                    message.bot, cfg["chat_id"], example_media, body, topic_id=cfg["topic_id"],
+                )
+                if media_ids:
+                    delivered_ids.extend(media_ids)
+                    primary_msg_id = media_ids[0]
+            except Exception:
+                logger.warning(
+                    "event=modcontact.example_media_failed user_id=%s request_id=%s",
+                    user.id, request_id, exc_info=True,
+                )
+        elif example_media:
+            media_ids: list[int] = []
+            try:
+                media_ids = await _send_example_media_with_caption(
+                    message.bot, cfg["chat_id"], example_media, None, topic_id=cfg["topic_id"],
+                )
+                delivered_ids.extend(media_ids)
+            except Exception:
+                logger.warning(
+                    "event=modcontact.example_media_failed user_id=%s request_id=%s",
+                    user.id, request_id, exc_info=True,
+                )
+            text_kw = {
+                "parse_mode": ParseMode.HTML,
+                "disable_web_page_preview": True,
+                "message_thread_id": cfg["topic_id"],
+            }
+            if media_ids:
+                text_kw["reply_to_message_id"] = media_ids[0]
+                text_kw["allow_sending_without_reply"] = True
+            text_msg = await message.bot.send_message(cfg["chat_id"], body, **text_kw)
+            primary_msg_id = int(text_msg.message_id)
+            delivered_ids.append(primary_msg_id)
+        if primary_msg_id is None:
+            text_msg = await message.bot.send_message(
+                cfg["chat_id"], body,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                message_thread_id=cfg["topic_id"],
+            )
+            primary_msg_id = int(text_msg.message_id)
+            delivered_ids.append(primary_msg_id)
     except Exception:
         logger.exception("event=modcontact.deliver_failed user_id=%s request_id=%s", user.id, request_id)
         await message.answer(t("modcontact_failed", lang), disable_web_page_preview=True)
         await state.set_state(UserFlow.idle)
         return
-    try:
-        if plugin.get("file_id") or file_available(plugin.get("file_path")):
-            await send_plugin_document(
+
+    if has_dialog_media(message):
+        try:
+            copied = await _copy_author_media(
+                message.bot, cfg["chat_id"], message,
+                primary_msg_id, cfg["topic_id"],
+            )
+            if copied is not None and getattr(copied, "message_id", None):
+                delivered_ids.append(int(copied.message_id))
+        except Exception:
+            logger.warning(
+                "event=modcontact.author_media_failed user_id=%s request_id=%s",
+                user.id, request_id, exc_info=True,
+            )
+
+    if has_plugin_file:
+        try:
+            plugin_msg = await send_plugin_document(
                 message.bot, cfg["chat_id"], plugin,
                 message_thread_id=cfg["topic_id"],
-                reply_to_message_id=delivered.message_id,
+                reply_to_message_id=primary_msg_id,
                 allow_sending_without_reply=True,
             )
-    except Exception:
-        logger.exception("event=modcontact.plugin_file_failed user_id=%s request_id=%s", user.id, request_id)
+            if plugin_msg is not None and getattr(plugin_msg, "message_id", None):
+                delivered_ids.append(int(plugin_msg.message_id))
+        except Exception:
+            logger.exception("event=modcontact.plugin_file_failed user_id=%s request_id=%s", user.id, request_id)
 
-    for sent in delivered_messages:
+    for msg_id in dict.fromkeys(delivered_ids):
         register_dialog_message(
-            int(cfg["chat_id"]), int(sent.message_id),
+            int(cfg["chat_id"]), int(msg_id),
             peer_id=int(user.id), request_id=str(request_id or slug),
             author_id=int(user.id), admin_id=0,
         )

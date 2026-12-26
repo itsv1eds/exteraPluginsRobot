@@ -945,5 +945,8 @@
   "btn_open_in_web_admin": "Open in web admin",
   "catalog_sort_new": "Sort: Newest",
   "catalog_sort_updated": "Sort: Updated",
-  "catalog_sort_popular": "Sort: Popular"
+  "catalog_sort_popular": "Sort: Popular",
+  "notify_rework_expiring_1d": "<tg-emoji emoji-id=\"5397867717397095424\">❗</tg-emoji> <b>Submission «{name}» will soon be rejected and deleted</b>\n\nYour submission in rework has had no updates. If you do not update it within <b>1 day</b>, it will be automatically rejected and deleted.",
+  "notify_rework_expiring_days": "<tg-emoji emoji-id=\"5397867717397095424\">❗</tg-emoji> <b>Submission «{name}» will be rejected and deleted in {days} days</b>\n\nYour submission is awaiting rework. If it is not updated within <b>{days} days</b>, it will be automatically rejected and deleted.\n\nTo keep your submission, make the requested changes and resubmit it for review.",
+  "notify_rework_expired": "<tg-emoji emoji-id=\"5398086773614096624\">❌</tg-emoji> <b>Submission «{name}» was rejected and deleted</b>\n\nYour submission in rework had no updates for 7 days, so it was automatically rejected and deleted."
 }

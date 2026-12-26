@@ -110,10 +110,12 @@ async def on_startup(bot: Bot) -> None:
     from core.request_store import (
         start_draft_cleanup_worker,
         start_draft_reminder_worker,
+        start_rework_expiry_worker,
         start_scheduled_publish_worker,
     )
     start_draft_cleanup_worker()
     start_draft_reminder_worker(bot)
+    start_rework_expiry_worker(bot)
     start_scheduled_publish_worker(bot)
 
     admin_flow.start_scheduled_posts_cleanup_worker()
@@ -146,10 +148,12 @@ async def on_shutdown(bot: Bot) -> None:
     from core.request_store import (
         stop_draft_cleanup_worker,
         stop_draft_reminder_worker,
+        stop_rework_expiry_worker,
         stop_scheduled_publish_worker,
     )
     await stop_draft_cleanup_worker()
     await stop_draft_reminder_worker()
+    await stop_rework_expiry_worker()
     await stop_scheduled_publish_worker()
 
     await admin_flow.stop_scheduled_posts_cleanup_worker()

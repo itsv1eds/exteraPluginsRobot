@@ -22,11 +22,15 @@ _history_keys: set[str] = set()
 _cleanup_task: Optional[asyncio.Task] = None
 _reminder_task: Optional[asyncio.Task] = None
 _scheduled_task: Optional[asyncio.Task] = None
+_rework_task: Optional[asyncio.Task] = None
 _draft_expiration = timedelta(hours=1)
 _draft_reminder_before = timedelta(minutes=10)
+_rework_expiration = timedelta(days=7)
+_rework_warning_before = timedelta(days=1)
 _cleanup_interval_seconds = 300
 _reminder_interval_seconds = 300
 _scheduled_interval_seconds = 30
+_rework_interval_seconds = 600
 _processing_requests: set[str] = set()
 
 _REQUEST_ROUTE_TOKEN_RE = re.compile(r"^q[0-9a-f]{20}$")
@@ -222,6 +226,8 @@ def _find_request_by_route_token(value: str) -> Optional[Dict[str, Any]]:
 def _touch_request(entry: Dict[str, Any]) -> None:
     entry["updated_at"] = _now_utc().isoformat()
     entry.pop("reminder_sent_at", None)
+    entry.pop("rework_warning_sent_at", None)
+    entry.pop("rework_grace_until", None)
 
 
 def add_request(payload: Dict[str, Any], request_type: str = "new") -> Dict[str, Any]:
@@ -745,6 +751,104 @@ def delete_requests_by_plugin_id(plugin_id: str) -> int:
             if delete_request(request_id):
                 removed += 1
     return removed
+
+
+def rework_deadline(entry: Dict[str, Any]) -> Optional[datetime]:
+    base = entry.get("updated_at") or entry.get("decided_at") or entry.get("submitted_at")
+    base_dt = _parse_datetime_utc(base) if base else None
+    deadline = base_dt + _rework_expiration if base_dt is not None else None
+    grace = entry.get("rework_grace_until")
+    if grace:
+        grace_dt = _parse_datetime_utc(grace)
+        if grace_dt is not None and (deadline is None or grace_dt > deadline):
+            deadline = grace_dt
+    return deadline
+
+
+def collect_rework_warnings(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    now = now or _now_utc()
+    warnings: List[Dict[str, Any]] = []
+    for entry in list(_get_requests_list()):
+        if entry.get("status") != "rework" or entry.get("history_only"):
+            continue
+        if entry.get("rework_warning_sent_at"):
+            continue
+        deadline = rework_deadline(entry)
+        if deadline is not None and (deadline - _rework_warning_before) <= now < deadline:
+            entry["rework_warning_sent_at"] = now.isoformat()
+            warnings.append(entry)
+    if warnings:
+        _save_requests_list()
+    return warnings
+
+
+def collect_expired_rework_requests(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    now = now or _now_utc()
+    expired: List[Dict[str, Any]] = []
+    for entry in list(_get_requests_list()):
+        if entry.get("status") != "rework" or entry.get("history_only"):
+            continue
+        deadline = rework_deadline(entry)
+        if deadline is not None and now >= deadline:
+            req_id = str(entry.get("id") or "")
+            if not req_id:
+                continue
+            update_request_status(
+                req_id,
+                "rejected",
+                comment="Заявка на доработке не обновлялась 7 дней",
+                actor="system",
+                actor_id=0,
+            )
+            delete_request(req_id)
+            expired.append(entry)
+    return expired
+
+
+def grant_rework_grace_all(days: int = 3, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    now = now or _now_utc()
+    grace_iso = (now + timedelta(days=days)).isoformat()
+    updated: List[Dict[str, Any]] = []
+    for entry in list(_get_requests_list()):
+        if entry.get("status") != "rework" or entry.get("history_only"):
+            continue
+        entry["rework_grace_until"] = grace_iso
+        entry.pop("rework_warning_sent_at", None)
+        updated.append(entry)
+    if updated:
+        _save_requests_list()
+    return updated
+
+
+async def _rework_expiry_loop(bot) -> None:
+    from bot.services.rework_expiry import process_rework_expirations
+
+    while True:
+        await asyncio.sleep(_rework_interval_seconds)
+        try:
+            expired, warned = await process_rework_expirations(bot)
+            if expired or warned:
+                logger.info("Rework expiry processed: expired=%s warned=%s", expired, warned)
+        except Exception:
+            logger.exception("Failed to process rework expirations")
+
+
+def start_rework_expiry_worker(bot) -> None:
+    global _rework_task
+    if _rework_task and not _rework_task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _rework_task = loop.create_task(_rework_expiry_loop(bot))
+
+
+async def stop_rework_expiry_worker() -> None:
+    global _rework_task
+    task = _rework_task
+    _rework_task = None
+    await _cancel_worker(task)
 
 
 def cleanup_hidden_requests() -> int:

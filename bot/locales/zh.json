@@ -945,5 +945,8 @@
   "btn_open_in_web_admin": "在网页管理后台打开",
   "catalog_sort_new": "排序：最新",
   "catalog_sort_updated": "排序：最近更新",
-  "catalog_sort_popular": "排序：热门"
+  "catalog_sort_popular": "排序：热门",
+  "notify_rework_expiring_1d": "<tg-emoji emoji-id=\"5397867717397095424\">❗</tg-emoji> <b>申请“{name}”即将被拒绝并删除</b>\n\n您的待修改申请一直没有更新。如果 <b>1 天</b>内未更新，它将被自动拒绝并删除。",
+  "notify_rework_expiring_days": "<tg-emoji emoji-id=\"5397867717397095424\">❗</tg-emoji> <b>申请“{name}”将在 {days} 天后被拒绝并删除</b>\n\n您的申请正处于待修改状态。如果在 <b>{days} 天</b>内未更新，它将被自动拒绝并删除。\n\n如需保留申请，请修改后重新提交审核。",
+  "notify_rework_expired": "<tg-emoji emoji-id=\"5398086773614096624\">❌</tg-emoji> <b>申请“{name}”已被拒绝并删除</b>\n\n您的待修改申请已连续 7 天未更新，因此已被自动拒绝并删除。"
 }
